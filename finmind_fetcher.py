@@ -523,9 +523,13 @@ def fetch_stock_intraday(stock_id: str, minutes: int, token: Optional[str] = Non
 
 # ===== 期貨分K（TaiwanFuturesKBar：1分K，一次一個日曆天，含夜盤）=====
 # 期貨日盤 08:45~13:45、夜盤 15:00~隔天 05:00，一天約 19 小時，5分K 一天就有約 228 根
-# （個股只有 54 根），所以不能用「抓幾天」，改成「湊滿跟個股分K一樣多的K棒數」，
-# 通道參數（轉折點靈敏度等，單位是「根K」）才能直接沿用。
-STOCK_BARS_PER_DAY = {5: 54, 15: 18}
+# （個股只有 54 根），所以不能用「抓幾天」，改成指定K棒數。
+# 15分K 用 100 根（約 1.3 個期貨交易日，看盤軟體一個畫面的範圍）：原本比照個股的
+# 144 根（約 2 天）會包進更早、更高的前一天高點，起點落錯、斜率被拉平
+# （例：台指 11/28 夜盤，144 根起點落在 11/26 12:15 的 39688，斜率 -1.5/根；
+#  100 根起點落在 11/27 10:30 的 39652，斜率 -5.3/根，跟手畫線一致）。
+FUTURES_BARS = {5: 216, 15: 100}
+FUTURES_SCALP_BARS = {5: 108, 15: 54}
 
 
 def _fetch_futures_kbar_day(futures_id: str, date: str, token: str) -> pd.DataFrame:
@@ -553,7 +557,8 @@ def fetch_futures_intraday(futures_id: str, minutes: int, token: Optional[str] =
                            target_bars: Optional[int] = None, scalp: bool = False) -> pd.DataFrame:
     """
     期貨分K（近月、日盤＋夜盤＝近全），用 FinMind 期貨 1 分K 合成。
-    K棒數比照個股分K：一般 5分K 216 根／15分K 144 根；極短線 5分K 108 根／15分K 54 根。
+    K棒數見 FUTURES_BARS：一般 5分K 216 根（約 1 天）／15分K 100 根（約 1.3 天）；
+    極短線 5分K 108 根／15分K 54 根。
     """
     from concurrent.futures import ThreadPoolExecutor
 
@@ -561,8 +566,7 @@ def fetch_futures_intraday(futures_id: str, minutes: int, token: Optional[str] =
     if not token:
         raise ValueError("缺少 FinMind API token")
     if target_bars is None:
-        days = (SCALP_DAYS if scalp else INTRADAY_DAYS).get(minutes, 4)
-        target_bars = days * STOCK_BARS_PER_DAY.get(minutes, 270 // minutes)
+        target_bars = (FUTURES_SCALP_BARS if scalp else FUTURES_BARS).get(minutes, 1140 // minutes)
     need_minutes = target_bars * minutes
 
     frames = {}
