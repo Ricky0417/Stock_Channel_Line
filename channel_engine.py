@@ -1248,7 +1248,8 @@ def extend_channel_to_now(df: pd.DataFrame, template: ChannelResult, last_idx: i
 
 
 def rebase_broken_channel(df: pd.DataFrame, result: ChannelResult,
-                           stale_lookback: int = 10, stale_threshold: float = 0.6) -> Optional[ChannelResult]:
+                           stale_lookback: int = 10, stale_threshold: float = 0.6,
+                           realign_fn=None) -> Optional[ChannelResult]:
     """
     當通道已經跌破/突破時，回頭檢查『崩跌發生之前』原通道是不是其實早就
     已經跟不上走勢——也就是說，飆股常常是「緩漲 → 加速噴出 → 急殺」三段式
@@ -1294,7 +1295,7 @@ def rebase_broken_channel(df: pd.DataFrame, result: ChannelResult,
         if ratio < stale_threshold:
             return None
 
-        realigned = try_realign_channel(df_pre_peak, result)
+        realigned = (realign_fn or try_realign_channel)(df_pre_peak, result)
         if realigned is None:
             return None
 
@@ -1638,7 +1639,124 @@ BREAK_FRAC = 0.15
 STOP_FRAC = 0.3
 
 
-def get_effective_channel(df: pd.DataFrame):
+def _slope_contradicts_trend(df: pd.DataFrame, result: ChannelResult) -> bool:
+    """
+    多頭通道（支撐線在下、往上等距）卻明顯往下斜，或空頭通道明顯往上斜：
+    從起點到現在，基準線往「反方向」移動超過半個通道寬就算。
+    分K常見：起點落在漲跌停/跳空那根，錨點跨過隔夜缺口，連出一條方向相反的線
+    （例：6269 15分K 標「多頭」但支撐線一路往下、外推到 47，股價 63）。
+    """
+    drift = result.slope * (len(df) - 1 - result.breakout_idx)
+    wrong_way = drift < 0 if result.trend == 'bullish' else drift > 0
+    return wrong_way and abs(drift) > 0.5 * result.channel_width
+
+
+def _rewidth_channel(df: pd.DataFrame, result: ChannelResult, pct: float) -> Optional[ChannelResult]:
+    """
+    基準線不動，通道寬度改用「起點到現在所有K棒偏離基準線的第 pct 百分位」：
+    多頭看 High 高出支撐線多少、空頭看 Low 低於壓力線多少，R1/S1 落在一般波段
+    高/低點附近。分K用：原作法只量起點後第一個轉折點，常量到跳空或漲跌停那根，
+    通道被撐得太寬（例：2408 15分K 被 11/24 漲停撐到寬 37 元）。
+    """
+    last_idx = len(df) - 1
+    b = result.breakout_idx
+    if last_idx - b < 5:
+        return None
+    x = np.arange(b, last_idx + 1)
+    line = result.slope * x + result.intercept
+    if result.trend == 'bullish':
+        dev = df['High'].values[b:last_idx + 1] - line
+    else:
+        dev = line - df['Low'].values[b:last_idx + 1]
+    dev = dev[dev > 0]
+    if len(dev) < 3:
+        return None
+    width = float(np.percentile(dev, pct))
+    if width <= 0:
+        return None
+    return _evaluate_channel(df, result, result.trend, result.slope, result.intercept, width)
+
+
+def _evaluate_channel(df: pd.DataFrame, result: ChannelResult, trend: str,
+                      slope: float, intercept: float, width: float) -> ChannelResult:
+    """用指定的方向/基準線/寬度重新算三條線位置、訊號、力竭（其他欄位沿用 result）"""
+    from dataclasses import replace
+    last_idx = len(df) - 1
+    b = result.breakout_idx
+    price = df['Close'].iloc[-1]
+    base = slope * last_idx + intercept
+    if trend == 'bullish':
+        is_ex, is_weak, pk, pk_pct = check_bullish_exhaustion(df, slope, intercept, width, b, last_idx)
+        signal, text = get_bullish_signal_v2(df, slope, intercept, width, last_idx, is_ex, b)
+        lines = (base, base + width, base + 2 * width)
+        pos = (price - base) / width * 100
+    else:
+        is_ex, is_weak, pk, pk_pct = check_bearish_exhaustion(df, slope, intercept, width, b, last_idx)
+        signal, text = get_bearish_signal_v2(df, slope, intercept, width, last_idx, is_ex, b)
+        lines = (base, base - width, base - 2 * width)
+        pos = (base - price) / width * 100
+    flag = is_ex or is_weak
+    return replace(result, trend=trend, slope=slope, intercept=intercept, channel_width=width,
+                   current_line1=lines[0], current_line2=lines[1], current_line3=lines[2],
+                   signal=signal, signal_text=text, position_pct=pos,
+                   is_exhausted=flag, exhaustion_peak_idx=pk if flag else None,
+                   exhaustion_peak_pct=pk_pct if flag else None)
+
+
+def _flip_channel_trend(df: pd.DataFrame, result: ChannelResult) -> Optional[ChannelResult]:
+    """
+    三條線的位置不動，只把方向反過來重新命名：往下斜的「多頭」通道
+    （支撐/R1/R2）等同於空頭通道（壓力=原R2、S1=原R1、S2=原支撐），反之亦然。
+    幾何形狀本來就貼合價格，錯的只是標籤，所以不重新擬合。
+    """
+    w = result.channel_width
+    if w <= 0:
+        return None
+    if result.trend == 'bullish':
+        return _evaluate_channel(df, result, 'bearish', result.slope, result.intercept + 2 * w, w)
+    return _evaluate_channel(df, result, 'bullish', result.slope, result.intercept - 2 * w, w)
+
+
+@dataclass(frozen=True)
+class ChannelParams:
+    """
+    跟K棒週期有關的參數（單位都是「根K」）。日K的預設值是原本回測調出來的；
+    分K另外調（見 INTRADAY_PARAMS）。
+    - order：主通道找轉折點時，左右各要比幾根K高/低
+    - realign_*：加速時「只看最近一段」重新擬合用的視窗與轉折靈敏度
+    - secondary_*：主通道跌破/突破後找反向新通道用的視窗與轉折靈敏度
+    - stale_lookback：判斷「通道跟不上走勢」看最近幾根K
+    """
+    order: int = 5
+    realign_window: int = 40
+    realign_order: int = 3
+    secondary_window: int = 60
+    secondary_order: int = 3
+    stale_lookback: int = CHANNEL_STALE_LOOKBACK
+    width_pct: Optional[float] = None   # None=用起點後第一個轉折點量寬度（日K原作法）
+    fix_slope_mismatch: bool = False    # 多頭通道往下斜／空頭往上斜時改判反方向（分K用）
+
+
+DAILY_PARAMS = ChannelParams()
+
+# 分K參數（60 檔高成交量個股、25 個交易日的分K walk-forward 回測挑出來的）：
+# 轉折點 order 從 5 放大到 10——分K的 5 根只有 25 分鐘（5分K）／75 分鐘（15分K），
+# 抓到的都是盤中雜訊小轉折，通道起點容易落在跳空K、寬度被單一急殺低點撐大。
+# 跟沿用日K參數相比：收盤落在通道內 78.5→80.9%（5分K）、80.1→83.8%（15分K），
+# 通道失效（已跌破/突破）比例 50→42%、46→38%，進場訊號模擬交易也較好。
+# 抓幾天資料見 finmind_fetcher.INTRADAY_DAYS。
+INTRADAY_PARAMS = {
+    5: ChannelParams(order=10, width_pct=70, fix_slope_mismatch=True),
+    15: ChannelParams(order=10, width_pct=70, fix_slope_mismatch=True),
+}
+
+
+def params_for(minutes: Optional[int]) -> ChannelParams:
+    """K棒週期 → 通道參數；None（日K）或沒調過的週期用日K參數"""
+    return INTRADAY_PARAMS.get(minutes, DAILY_PARAMS) if minutes else DAILY_PARAMS
+
+
+def get_effective_channel(df: pd.DataFrame, params: Optional['ChannelParams'] = None):
     """
     計算通道，並自動偵測「原通道是否已經跟不上走勢」，分兩種情況處理：
 
@@ -1654,18 +1772,27 @@ def get_effective_channel(df: pd.DataFrame):
         (result, old_result)：old_result 是情況1被取代掉的舊通道（疊圖對照用），
         其他情況為 None
     """
-    result = calculate_channel(df)
+    p = params or DAILY_PARAMS
+    result = calculate_channel(df, order=p.order)
     if result is None:
         return None, None
+    if p.width_pct is not None:
+        result = _rewidth_channel(df, result, p.width_pct) or result
+    # 方向檢查要在量完寬度之後（原作法量出的寬度可能只有零點幾，判斷會失準）
+    if p.fix_slope_mismatch and _slope_contradicts_trend(df, result):
+        result = _flip_channel_trend(df, result) or result
 
-    outside_ratio = channel_outside_ratio(df, result, lookback=CHANNEL_STALE_LOOKBACK)
+    def _realign(d, r):
+        return try_realign_channel(d, r, order=p.realign_order, recent_window=p.realign_window)
+
+    outside_ratio = channel_outside_ratio(df, result, lookback=p.stale_lookback)
     if outside_ratio >= CHANNEL_STALE_THRESHOLD:
-        realigned = try_realign_channel(df, result)
+        realigned = _realign(df, result)
         if realigned is not None:
             return realigned, result
-    elif channel_outside_ratio(df, result, lookback=CHANNEL_STALE_LOOKBACK,
+    elif channel_outside_ratio(df, result, lookback=p.stale_lookback,
                                widths=1) >= ACCEL_MID_THRESHOLD:
-        realigned = try_realign_channel(df, result)
+        realigned = _realign(df, result)
         if (realigned is not None and realigned.trend == result.trend
                 and realigned.slope * result.slope > 0
                 and abs(realigned.slope) >= ACCEL_SLOPE_RATIO * abs(result.slope)):
@@ -1673,8 +1800,9 @@ def get_effective_channel(df: pd.DataFrame):
 
     if result.signal in BROKEN_SIGNALS:
         rebased = rebase_broken_channel(df, result,
-                                         stale_lookback=CHANNEL_STALE_LOOKBACK,
-                                         stale_threshold=CHANNEL_STALE_THRESHOLD)
+                                         stale_lookback=p.stale_lookback,
+                                         stale_threshold=CHANNEL_STALE_THRESHOLD,
+                                         realign_fn=_realign)
         if rebased is not None:
             result = rebased
 
@@ -1826,7 +1954,7 @@ def apply_momentum_filter(df: pd.DataFrame, result: ChannelResult) -> ChannelRes
     return result
 
 
-def analyze_channel(df: pd.DataFrame) -> Optional[ChannelAnalysis]:
+def analyze_channel(df: pd.DataFrame, params: Optional['ChannelParams'] = None) -> Optional[ChannelAnalysis]:
     """
     完整分析流程（手動查詢、掃描、回測共用）：
     1. get_effective_channel 算出主通道（含加速校正/崩跌回溯）
@@ -1834,13 +1962,15 @@ def analyze_channel(df: pd.DataFrame) -> Optional[ChannelAnalysis]:
        （主通道的「已跌破」只在跌破當下有意義，之後每天重複同一句就是落後資訊）
     3. 進場訊號附上停損/目標/風報比
     """
-    result, old_result = get_effective_channel(df)
+    p = params or DAILY_PARAMS
+    result, old_result = get_effective_channel(df, p)
     if result is None:
         return None
 
     secondary = None
     if old_result is None and result.signal in BROKEN_SIGNALS:
-        secondary = try_secondary_channel(df, result)
+        secondary = try_secondary_channel(df, result, order=p.secondary_order,
+                                          recent_window=p.secondary_window)
 
     effective = secondary if secondary is not None else result
     effective = apply_momentum_filter(df, effective)

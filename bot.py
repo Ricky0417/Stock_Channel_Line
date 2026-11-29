@@ -27,7 +27,7 @@ from telegram.ext import (
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from channel_engine import (
-    analyze_channel, get_next_day_levels, ChannelAnalysis,
+    analyze_channel, get_next_day_levels, ChannelAnalysis, params_for,
     ACTION_SIGNALS, WATCH_SIGNALS, BROKEN_SIGNALS, STOP_FRAC, BREAK_FRAC,
 )
 from chart_drawer import draw_channel_chart
@@ -35,6 +35,7 @@ from finmind_fetcher import (
     fetch_stock_ohlc, fetch_stock_ohlc_with_realtime, fetch_stock_name,
     fetch_futures_ohlc, is_futures_keyword, get_futures_info,
     search_stock_by_name, fetch_realtime_snapshot, fetch_stock_intraday,
+    get_index_id, INDEX_NAMES,
 )
 from predict_engine import init_engine, get_engine
 
@@ -124,6 +125,9 @@ def today_tw() -> date:
 # ──────────────────────────────────────────────────────────────────────────
 
 def _clean_code(text: str) -> str:
+    index_id = get_index_id(text)
+    if index_id:
+        return index_id  # 指數代號有分大小寫（'TPEx'），不能直接 upper
     return text.strip().upper().replace('.TWO', '').replace('.TW', '')
 
 
@@ -162,7 +166,7 @@ def get_stock_data_realtime(ticker_code: str) -> tuple:
 def resolve_stock_code(text: str) -> Optional[str]:
     """股號或股名 → 股號；都不是的話回傳 None"""
     code = _clean_code(text)
-    if code.isdigit() and 4 <= len(code) <= 6:
+    if code in INDEX_NAMES or (code.isdigit() and 4 <= len(code) <= 6):
         return code
     found = search_stock_by_name(text.strip(), token=FINMIND_TOKEN)
     return found[0] if found else None
@@ -263,7 +267,8 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• 高於季線10%以上的強勢股觸上軌，不建議停利出清或放空\n\n"
         "📋 <b>指令：</b>\n"
         "• 輸入股號/股名 → 畫日K圖\n"
-        "• <code>/5min 股號</code>、<code>/15min 股號</code> → 畫5分K／15分K通道（約近3天／8天）\n"
+        "• 輸入「加權」「大盤」「櫃買」→ 指數日K圖\n"
+        "• <code>/5min 股號</code>、<code>/15min 股號</code> → 畫5分K／15分K通道（約近4天／8天）\n"
         "• <code>/watch 股號</code> → 加入觀察\n"
         "• <code>/unwatch 股號</code> → 移除觀察\n"
         "• <code>/list</code> → 觀察清單\n"
@@ -300,7 +305,7 @@ def _build_analysis_reply(text: str, minutes: Optional[int] = None):
     if df is None or len(df) < 30:
         return f"❌ 找不到 {text} 的資料，或資料不足", None, None
 
-    analysis = analyze_channel(df)
+    analysis = analyze_channel(df, params_for(minutes))
     if analysis is None:
         return f"❌ 無法計算 {text} 的通道（資料不足或趨勢不明確）", None, None
 
@@ -828,8 +833,8 @@ async def review_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # 在 Telegram 輸入「/」時跳出的指令選單（指令名稱限小寫英數與底線，說明最多 256 字）
 BOT_COMMANDS = [
     ("help", "使用說明（通道邏輯、訊號規則、指令）"),
-    ("5min", "5分K通道，例：/5min 8039（約近3天）"),
-    ("15min", "15分K通道，例：/15min 台虹（約近8天）"),
+    ("5min", "5分K通道，例：/5min 8039、/5min 加權（約近4天）"),
+    ("15min", "15分K通道，例：/15min 台虹、/15min 櫃買（約近8天）"),
     ("watch", "加入觀察清單，例：/watch 2408 或 /watch 南亞科"),
     ("unwatch", "移出觀察清單，例：/unwatch 2408"),
     ("list", "查看觀察清單"),

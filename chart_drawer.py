@@ -175,14 +175,21 @@ def draw_channel_chart(df: pd.DataFrame, result: ChannelResult, ticker_name: str
     # Highlight breakout volume
     ax2.bar(result.breakout_idx, df['Volume'].iloc[result.breakout_idx], color='yellow', alpha=0.9)
 
-    # Right side labels
+    # Y 軸範圍：以K棒價格區間為主，通道線最多再往外延伸一個價格區間。
+    # 主通道已失效、外推到離譜位置時（例：分K跳空後斜率極陡，外推到股價的
+    # 三分之一），不讓它把整張圖撐開、K棒全擠在一角；超出範圍的線直接被裁掉
+    p_lo, p_hi = float(df['Low'].min()), float(df['High'].max())
+    span = max(p_hi - p_lo, p_hi * 0.01)
+    cur_lo, cur_hi = ax1.get_ylim()
+    ax1.set_ylim(max(cur_lo, p_lo - span), min(cur_hi, p_hi + span))
+
+    # Right side labels（線在 Y 軸範圍外的不顯示；不能用 clip_on，文字會被圖框右緣切掉）
     last_x = len(df) + 10
-    ax1.text(last_x, result.current_line1, f'{labels[0]}: {result.current_line1:.0f}',
-             color=line_color, fontsize=10, va='center', fontweight='bold')
-    ax1.text(last_x, result.current_line2, f'{labels[1]}: {result.current_line2:.0f}',
-             color=line_color, fontsize=10, va='center', fontweight='bold')
-    ax1.text(last_x, result.current_line3, f'{labels[2]}: {result.current_line3:.0f}',
-             color=line_color, fontsize=10, va='center', fontweight='bold')
+    y_lo, y_hi = ax1.get_ylim()
+    for lbl, val in zip(labels, (result.current_line1, result.current_line2, result.current_line3)):
+        if y_lo <= val <= y_hi:
+            ax1.text(last_x, val, f'{lbl}: {val:.0f}',
+                     color=line_color, fontsize=10, va='center', fontweight='bold')
     ax1.text(len(df) + 1, current_price + (result.channel_width * 0.03),
              f'{current_price:.1f}', color='orange', fontsize=9)
 
@@ -231,6 +238,11 @@ def draw_channel_chart(df: pd.DataFrame, result: ChannelResult, ticker_name: str
     ax2.grid(True, alpha=0.15, color='gray')
     ax2.tick_params(colors='white')
     ax2.set_xlim(-2, len(df) + 15)
+    if not (df['Volume'] > 0).any():
+        # 指數分K沒有成交量資料
+        ax2.set_yticks([])
+        ax2.text(len(df) / 2, 0.5, '（無成交量資料）', color='gray', fontsize=11,
+                 ha='center', va='center', transform=ax2.get_xaxis_transform())
 
     # X-axis dates
     tick_positions = np.linspace(0, len(df) - 1, 10, dtype=int)

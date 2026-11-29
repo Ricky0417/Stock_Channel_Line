@@ -45,6 +45,22 @@ def get_futures_info(text: str) -> tuple:
     """回傳 (data_id, display_name)，找不到回傳 (None, None)"""
     return FUTURES_ALIASES.get(text.strip(), (None, None))
 
+
+# 指數：FinMind 的 TaiwanStockPrice（日K）與 TaiwanStockKBar（1分K）都直接支援，
+# data_id 有分大小寫（'TPEx'），所以一律先轉成標準代號再查
+INDEX_NAMES = {'TAIEX': '加權指數', 'TPEx': '櫃買指數'}
+INDEX_ALIASES = {
+    '加權': 'TAIEX', '加權指數': 'TAIEX', '大盤': 'TAIEX', '台股': 'TAIEX',
+    '發行量加權股價指數': 'TAIEX', 'TAIEX': 'TAIEX', 'TWII': 'TAIEX',
+    '櫃買': 'TPEx', '櫃買指數': 'TPEx', '櫃檯': 'TPEx', '上櫃': 'TPEx', 'OTC': 'TPEx', 'TPEX': 'TPEx',
+}
+
+
+def get_index_id(text: str) -> Optional[str]:
+    """指數關鍵字 → FinMind data_id（'TAIEX' / 'TPEx'）；不是指數回傳 None"""
+    t = text.strip()
+    return INDEX_ALIASES.get(t) or INDEX_ALIASES.get(t.upper())
+
 # 股票代號 -> 中文名稱 的記憶體快取。基本資料（股名）幾乎不會變動，
 # 用簡單的 dict 快取就好，避免每次分析同一檔股票都重打一次 API，
 # 也不需要處理過期問題（重啟 bot 就會自然清空重抓）。
@@ -129,6 +145,8 @@ def fetch_stock_name(stock_id: str, token: Optional[str] = None) -> Optional[str
         （設計成不拋例外，因為股名只是顯示用的附加資訊，抓不到也不該讓
         整個分析流程掛掉，呼叫端沒拿到名稱時 fallback 顯示代號就好）
     """
+    if stock_id in INDEX_NAMES:
+        return INDEX_NAMES[stock_id]
     if stock_id in _stock_name_cache:
         return _stock_name_cache[stock_id]
 
@@ -389,8 +407,35 @@ INTRADAY_MINUTES_PER_DAY = 270      # 09:00 ~ 13:30
 INTRADAY_TARGET_BARS = 130          # 跟日K差不多的K棒數（日K約 120 根），通道參數才通用
 
 
+def _fetch_index_5s_day(data_id: str, date: str, token: str) -> pd.DataFrame:
+    """抓某一天的 5 秒指數（沒有成交量）；欄位整理成跟 1 分K 一樣，交給 _resample_session 合成"""
+    headers = {"Authorization": f"Bearer {token}"}
+    params = {"dataset": "TaiwanStockEvery5SecondsIndex", "data_id": data_id, "start_date": date}
+    resp = requests.get(FINMIND_API_URL, headers=headers, params=params, timeout=30)
+    if resp.status_code != 200:
+        raise ValueError(f"FinMind 5秒指數回應錯誤 (HTTP {resp.status_code}): {resp.text[:200]}")
+    data = resp.json().get("data", [])
+    if not data:
+        return pd.DataFrame()
+    d = pd.DataFrame(data)
+    d = d[d["date"] == date]
+    if d.empty:
+        return d
+    d["Date"] = pd.to_datetime(d["date"] + " " + d["time"])
+    for col in ("Open", "High", "Low", "Close"):
+        d[col] = d["price"]
+    d["Volume"] = 0
+    return d
+
+
+# 1分K（TaiwanStockKBar）沒有的指數，改用 5 秒指數合成
+INDEX_5S_IDS = {'TPEx': 'TPExIndex'}
+
+
 def _fetch_kbar_day(stock_id: str, date: str, token: str) -> pd.DataFrame:
     """抓某一天的 1 分K；非交易日回傳空 DataFrame"""
+    if stock_id in INDEX_5S_IDS:
+        return _fetch_index_5s_day(INDEX_5S_IDS[stock_id], date, token)
     headers = {"Authorization": f"Bearer {token}"}
     params = {"dataset": "TaiwanStockKBar", "data_id": stock_id, "start_date": date}
     resp = requests.get(FINMIND_API_URL, headers=headers, params=params, timeout=15)
@@ -424,8 +469,13 @@ def _resample_session(df_1m: pd.DataFrame, minutes: int) -> pd.DataFrame:
     return out[["Open", "High", "Low", "Close", "Volume"]].astype(float)
 
 
+# 各週期抓幾個交易日（跟 channel_engine.INTRADAY_PARAMS 一起回測挑出來的）
+INTRADAY_DAYS = {5: 4, 15: 8}
+
+
 def fetch_stock_intraday(stock_id: str, minutes: int, token: Optional[str] = None,
-                         target_bars: int = INTRADAY_TARGET_BARS) -> pd.DataFrame:
+                         target_bars: int = INTRADAY_TARGET_BARS,
+                         days: Optional[int] = None) -> pd.DataFrame:
     """
     台股分K（5/15 分K等），用 FinMind 1 分K 合成。
 
@@ -443,7 +493,7 @@ def fetch_stock_intraday(stock_id: str, minutes: int, token: Optional[str] = Non
         raise ValueError("缺少 FinMind API token")
 
     bars_per_day = INTRADAY_MINUTES_PER_DAY // minutes
-    need_days = math.ceil(target_bars / bars_per_day)
+    need_days = days or INTRADAY_DAYS.get(minutes) or math.ceil(target_bars / bars_per_day)
 
     frames = {}
     day = datetime.now().date()
