@@ -521,15 +521,92 @@ def fetch_stock_intraday(stock_id: str, minutes: int, token: Optional[str] = Non
     return out[out["Open"] > 0]
 
 
+# ===== 期貨分K（TaiwanFuturesKBar：1分K，一次一個日曆天，含夜盤）=====
+# 期貨日盤 08:45~13:45、夜盤 15:00~隔天 05:00，一天約 19 小時，5分K 一天就有約 228 根
+# （個股只有 54 根），所以不能用「抓幾天」，改成「湊滿跟個股分K一樣多的K棒數」，
+# 通道參數（轉折點靈敏度等，單位是「根K」）才能直接沿用。
+STOCK_BARS_PER_DAY = {5: 54, 15: 18}
+
+
+def _fetch_futures_kbar_day(futures_id: str, date: str, token: str) -> pd.DataFrame:
+    """某個日曆天的期貨 1 分K，只留當天成交量最大的單月合約（=近月）"""
+    headers = {"Authorization": f"Bearer {token}"}
+    params = {"dataset": "TaiwanFuturesKBar", "data_id": futures_id, "start_date": date}
+    resp = requests.get(FINMIND_API_URL, headers=headers, params=params, timeout=30)
+    if resp.status_code != 200:
+        raise ValueError(f"FinMind 期貨分K回應錯誤 (HTTP {resp.status_code}): {resp.text[:200]}")
+    data = resp.json().get("data", [])
+    if not data:
+        return pd.DataFrame()
+    d = pd.DataFrame(data)
+    d = d[d["contract_date"].str.len() == 6]     # 排除價差合約（202612/202701）
+    if d.empty:
+        return d
+    near = d.groupby("contract_date")["volume"].sum().idxmax()
+    d = d[d["contract_date"] == near].copy()
+    d["Date"] = pd.to_datetime(d["date"].str[:10] + " " + d["minute"])
+    return d.rename(columns={"open": "Open", "high": "High", "low": "Low",
+                             "close": "Close", "volume": "Volume"})
+
+
+def fetch_futures_intraday(futures_id: str, minutes: int, token: Optional[str] = None,
+                           target_bars: Optional[int] = None, scalp: bool = False) -> pd.DataFrame:
+    """
+    期貨分K（近月、日盤＋夜盤＝近全），用 FinMind 期貨 1 分K 合成。
+    K棒數比照個股分K：一般 5分K 216 根／15分K 144 根；極短線 5分K 108 根／15分K 54 根。
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    token = token or os.environ.get("FINMIND_TOKEN")
+    if not token:
+        raise ValueError("缺少 FinMind API token")
+    if target_bars is None:
+        days = (SCALP_DAYS if scalp else INTRADAY_DAYS).get(minutes, 4)
+        target_bars = days * STOCK_BARS_PER_DAY.get(minutes, 270 // minutes)
+    need_minutes = target_bars * minutes
+
+    frames = {}
+    day = datetime.now().date()
+    checked = 0
+    # 往回逐批抓日曆天（含週六：週五夜盤會延續到週六 05:00），直到 1 分K 夠用
+    while sum(len(f) for f in frames.values()) < need_minutes and checked < 30:
+        batch = [(day - timedelta(days=k)).strftime("%Y-%m-%d") for k in range(4)]
+        day -= timedelta(days=4)
+        checked += 4
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            for date, d in zip(batch, ex.map(lambda x: _fetch_futures_kbar_day(futures_id, x, token), batch)):
+                if not d.empty:
+                    frames[date] = d
+
+    if not frames:
+        raise ValueError(f"FinMind 沒有回傳 {futures_id} 的期貨分K資料")
+
+    df = pd.concat([frames[k] for k in sorted(frames)], ignore_index=True)
+    df = df.set_index("Date").sort_index()
+    out = df.resample(f"{minutes}min", label="left", closed="left").agg(
+        {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"})
+    out = out.dropna(subset=["Open"])
+    out = out[out["Open"] > 0].astype(float)
+    out.index.name = "Date"
+    return out.iloc[-target_bars:]
+
+
 def fetch_futures_ohlc(
     futures_id: str,
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
     token: Optional[str] = None,
     lookback_days: int = 180,
+    full_session: bool = True,
 ) -> pd.DataFrame:
     """
-    從 FinMind 抓取台灣期貨日線 OHLCV 資料（近月合約，一般交易時段）
+    從 FinMind 抓取台灣期貨日線 OHLCV 資料（近月合約）
+
+    full_session=True（預設）＝「近全」：日盤＋前一晚夜盤合成一根日K，跟看盤軟體的
+    「台指近全」一致——開盤取夜盤開盤（前一交易日 15:00）、高低取兩盤合計、收盤取
+    日盤收盤、量相加。FinMind 的夜盤（after_market）記在它收盤的那一天（例：11/27
+    的夜盤是 11/26 15:00 ~ 11/27 05:00），所以同一天的夜盤接在同一天日盤前面。
+    full_session=False 只用日盤（一般交易時段）。
 
     Args:
         futures_id: 期貨代碼，例如 'TX'（台指期）、'MTX'（小台）
@@ -568,23 +645,45 @@ def fetch_futures_ohlc(
     if not data:
         raise ValueError(f"FinMind 沒有回傳 {futures_id} 的期貨資料。")
 
-    df = pd.DataFrame(data)
+    raw = pd.DataFrame(data)
 
-    # 只取一般交易時段（排除 after_market 盤後）
-    if 'trading_session' in df.columns:
-        df = df[df['trading_session'] == 'position']
+    # 只取單月合約（contract_date 長度為6的純月份，排除價差合約如 202607/202608）
+    if 'contract_date' in raw.columns:
+        raw = raw[raw['contract_date'].str.len() == 6]
+    for col in ('open', 'max', 'min', 'close', 'volume'):
+        raw[col] = pd.to_numeric(raw[col], errors='coerce').fillna(0)
 
-    # 只取近月合約（contract_date 長度為6的純月份，排除價差合約如 202607/202608）
-    if 'contract_date' in df.columns:
-        df = df[df['contract_date'].str.len() == 6]
+    if 'trading_session' in raw.columns:
+        day = raw[raw['trading_session'] == 'position']
+        night = raw[raw['trading_session'] == 'after_market']
+    else:
+        day, night = raw, raw.iloc[0:0]
 
-    if df.empty:
+    if day.empty:
         raise ValueError(f"過濾後 {futures_id} 無有效資料（可能是非交易時段或資料格式異常）。")
 
-    # 每天可能有多個月份合約，取成交量最大的那個（=近月主力合約）
-    df['volume'] = pd.to_numeric(df['volume'], errors='coerce').fillna(0)
-    idx_max_vol = df.groupby('date')['volume'].idxmax()
-    df = df.loc[idx_max_vol]
+    # 每天可能有多個月份合約，取日盤成交量最大的那個（=近月主力合約）
+    df = day.loc[day.groupby('date')['volume'].idxmax()].copy()
+
+    if full_session and not night.empty:
+        # 夜盤用同一個合約；記在非交易日（例：週末）的夜盤歸到下一個交易日
+        day_dates = sorted(df['date'].unique())
+        contract_of = dict(zip(df['date'], df['contract_date']))
+        n = night[night['open'] > 0].copy()
+        pos = pd.Series(day_dates).searchsorted(n['date'].values)
+        n = n[pos < len(day_dates)]
+        n['day'] = [day_dates[i] for i in pos[pos < len(day_dates)]]
+        n = n[n['contract_date'] == n['day'].map(contract_of)]
+        n = n.sort_values('date').groupby('day').agg(
+            n_open=('open', 'first'), n_max=('max', 'max'), n_min=('min', 'min'), n_vol=('volume', 'sum'))
+        df = df.join(n, on='date')
+        has = df['n_open'].notna()
+        df.loc[has, 'open'] = df.loc[has, 'n_open']
+        df.loc[has, 'max'] = df.loc[has, ['max', 'n_max']].max(axis=1)
+        # 日盤沒成交（漲跌停鎖死）時 min=0，不能拿來比
+        day_min = df['min'].where(df['min'] > 0)
+        df.loc[has, 'min'] = pd.concat([day_min[has], df.loc[has, 'n_min']], axis=1).min(axis=1)
+        df.loc[has, 'volume'] = df.loc[has, 'volume'] + df.loc[has, 'n_vol']
 
     df = df.rename(columns={
         "date": "Date",

@@ -35,7 +35,7 @@ from finmind_fetcher import (
     fetch_stock_ohlc, fetch_stock_ohlc_with_realtime, fetch_stock_name,
     fetch_futures_ohlc, is_futures_keyword, get_futures_info,
     search_stock_by_name, fetch_realtime_snapshot, fetch_stock_intraday,
-    get_index_id, INDEX_NAMES, SCALP_DAYS,
+    get_index_id, INDEX_NAMES, SCALP_DAYS, fetch_futures_intraday,
 )
 from predict_engine import init_engine, get_engine
 
@@ -269,6 +269,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• 輸入股號/股名 → 畫日K圖\n"
         "• 輸入「加權」「大盤」「櫃買」→ 指數日K圖\n"
         "• <code>/5min 股號</code>、<code>/15min 股號</code> → 畫5分K／15分K通道（約近4天／8天）\n"
+        "• 期貨也可以：<code>/5min 台指</code>、<code>/15min 小台</code>（近月、日盤＋夜盤＝近全）\n"
         "• 後面加「短」（例：<code>/5min 8039 短</code>）→ 極短線模式：只看近1~2天、抓最近這一段的通道\n"
         "• <code>/watch 股號</code> → 加入觀察\n"
         "• <code>/unwatch 股號</code> → 移除觀察\n"
@@ -284,7 +285,16 @@ def _build_analysis_reply(text: str, minutes: Optional[int] = None, scalp: bool 
     minutes=None 為日K；5/15 等為分K（用 FinMind 1分K 合成）。
     Returns: (error_message, chart_buf, caption)
     """
-    if minutes:
+    if minutes and is_futures_keyword(text):
+        # 期貨分K：近月合約、日盤＋夜盤（近全）
+        futures_id, futures_name = get_futures_info(text)
+        try:
+            df = fetch_futures_intraday(futures_id, minutes, token=FINMIND_TOKEN, scalp=scalp)
+        except Exception as e:
+            logger.error(f"Futures intraday fetch error for {futures_id}: {e}")
+            return f"❌ 抓不到 {text} 的{minutes}分K：{e}", None, None
+        name, is_realtime, snapshot = f"{futures_name} 近全", False, None
+    elif minutes:
         try:
             df = fetch_stock_intraday(text, minutes, token=FINMIND_TOKEN,
                                       days=SCALP_DAYS.get(minutes) if scalp else None)
@@ -300,7 +310,8 @@ def _build_analysis_reply(text: str, minutes: Optional[int] = None, scalp: bool 
         except Exception as e:
             logger.error(f"Futures fetch error for {futures_id}: {e}")
             return f"❌ 找不到 {text} 的資料：{e}", None, None
-        name, is_realtime, snapshot = futures_name, False, None
+        # 期貨日K＝近月合約、日盤＋前一晚夜盤合成（同看盤軟體的「近全」）
+        name, is_realtime, snapshot = f"{futures_name} 近全", False, None
     else:
         df, name, _, is_realtime, snapshot = get_stock_data_realtime(text)
 
@@ -471,7 +482,10 @@ async def intraday_analyze(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if scalp:
         args = args[:-1]
     query = " ".join(args).strip()
-    code = await asyncio.to_thread(resolve_stock_code, query)
+    if is_futures_keyword(query):
+        code = query.strip()   # 台指、小台、TX… 期貨分K
+    else:
+        code = await asyncio.to_thread(resolve_stock_code, query)
     if code is None:
         await update.message.reply_text(f"❌ 找不到股票：{query}")
         return

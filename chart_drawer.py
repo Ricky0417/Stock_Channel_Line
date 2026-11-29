@@ -181,7 +181,10 @@ def draw_channel_chart(df: pd.DataFrame, result: ChannelResult, ticker_name: str
     p_lo, p_hi = float(df['Low'].min()), float(df['High'].max())
     span = max(p_hi - p_lo, p_hi * 0.01)
     cur_lo, cur_hi = ax1.get_ylim()
-    ax1.set_ylim(max(cur_lo, p_lo - span), min(cur_hi, p_hi + span))
+    y_lo_new, y_hi_new = max(cur_lo, p_lo - span), min(cur_hi, p_hi + span)
+    # 上方留一條空白帶給訊號文字框，避免框蓋到最高的幾根K棒
+    y_hi_new = max(y_hi_new, p_hi + 0.14 * (y_hi_new - y_lo_new))
+    ax1.set_ylim(y_lo_new, y_hi_new)
 
     # Right side labels（線在 Y 軸範圍外的不顯示；不能用 clip_on，文字會被圖框右緣切掉）
     last_x = len(df) + 10
@@ -228,8 +231,13 @@ def draw_channel_chart(df: pd.DataFrame, result: ChannelResult, ticker_name: str
     ax1.set_title(f'{ticker_name} - {trend_text} 等距平行通道{realtime_suffix}',
                   fontsize=14, fontweight='bold', color='white')
     ax1.set_ylabel('Price (TWD)', color='white')
-    ax1.legend(loc='upper left' if result.trend == 'bullish' else 'upper right',
-               fontsize=9, facecolor='#2a2a3e', labelcolor='white', framealpha=0.9)
+    # 圖例放到整張圖最下方（成交量下面）、橫向排列：放在價格區內不管擺哪個角落，
+    # 都可能蓋到K棒（例：2408 5分K 極短線，最新K棒剛好在右上角）
+    handles, legend_labels = ax1.get_legend_handles_labels()
+    if handles:
+        fig.legend(handles, legend_labels, loc='upper center', bbox_to_anchor=(0.5, 0.0),
+                   ncol=min(4, len(handles)), fontsize=9, facecolor='#2a2a3e',
+                   labelcolor='white', framealpha=0.9, edgecolor='#555577')
     ax1.grid(True, alpha=0.15, color='gray')
     ax1.tick_params(colors='white')
     ax1.set_xlim(-2, len(df) + 15)
