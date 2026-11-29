@@ -27,7 +27,9 @@ from channel_engine import ChannelResult
 def draw_channel_chart(df: pd.DataFrame, result: ChannelResult, ticker_name: str,
                         is_realtime_last: bool = False,
                         secondary_result: Optional[ChannelResult] = None,
-                        secondary_label: str = '新') -> BytesIO:
+                        secondary_label: str = '新',
+                        signal_text: Optional[str] = None,
+                        signal: Optional[str] = None) -> BytesIO:
     """
     繪製通道圖，回傳圖片 BytesIO
 
@@ -44,6 +46,9 @@ def draw_channel_chart(df: pd.DataFrame, result: ChannelResult, ticker_name: str
         secondary_label: 疊加通道的標籤前綴，預設「新」（用於情況1：新反向通道）；
             情況2（原通道被取代）應傳入「原」，圖上會顯示「原Support」等字樣，
             避免把「已經被取代的舊通道」誤標成「新通道」。
+        signal_text / signal: 圖上顯示的操作建議。主通道跌破後改用新通道判斷時，
+            要傳入新通道的訊號，圖上文字才會跟 Telegram 訊息一致；
+            沒傳就用 result 自己的訊號。
     """
     fig, axes = plt.subplots(2, 1, figsize=(14, 9), gridspec_kw={'height_ratios': [3, 1]})
     ax1, ax2 = axes
@@ -189,15 +194,22 @@ def draw_channel_chart(df: pd.DataFrame, result: ChannelResult, ticker_name: str
         'watch_buy': '#88ff88', 'watch_sell': '#ffaa44',
         'watch_short': '#ff8888', 'watch_cover': '#88ff88',
         'watch_reversal_up': '#88ff88', 'watch_reversal_down': '#ff8888',
-        'neutral': '#aaaaaa',
+        'neutral': '#aaaaaa', 'neutral_up': '#88ff88', 'neutral_down': '#ff8888',
+        'watch_buy_weak': '#cccc66', 'sell_trend': '#ffaa44',
+        'watch_breakdown': '#ffaa44', 'watch_breakout': '#88ff88',
         'exhaustion': '#ff00ff', 'watch_exhaustion': '#ff88ff',
         'reverse_exhaustion': '#ff00ff', 'watch_reverse_exhaustion': '#ff88ff',
     }
-    sig_color = signal_color.get(result.signal, '#aaaaaa')
+    shown_signal = signal or result.signal
+    shown_text = signal_text or result.signal_text
+    sig_color = signal_color.get(shown_signal, '#aaaaaa')
     # \ufe0f（emoji 顏色選擇符）是隱形字元，但 Noto Sans CJK 字型沒有這個
     # glyph，畫在圖上會多一個缺字方塊，這裡先過濾掉，不影響原本傳回給
     # Telegram 訊息用的 result.signal_text（那邊是原生 emoji 顯示不受影響）
-    chart_signal_text = result.signal_text.replace('\ufe0f', '')
+    # \u88dc\u5145\uff1a\u2705\ud83d\udc40 \u9019\u985e emoji\uff08Unicode \u985e\u5225 So\uff09\u5b57\u578b\u4e5f\u6c92\u6709\uff0c\u4e00\u4f75\u62ff\u6389
+    import unicodedata
+    chart_signal_text = ''.join(ch for ch in shown_text.replace('\ufe0f', '')
+                                if unicodedata.category(ch) != 'So').strip()
     ax1.text(len(df) // 2, ax1.get_ylim()[1] if ax1.get_ylim()[1] > 0 else df['High'].max() * 1.02,
              chart_signal_text, color=sig_color, fontsize=12, fontweight='bold',
              ha='center', va='top',
@@ -222,7 +234,9 @@ def draw_channel_chart(df: pd.DataFrame, result: ChannelResult, ticker_name: str
 
     # X-axis dates
     tick_positions = np.linspace(0, len(df) - 1, 10, dtype=int)
-    date_labels = [df.index[i].strftime('%m/%d') for i in tick_positions]
+    intraday = any(ts.hour or ts.minute for ts in df.index[-5:])
+    date_fmt = '%m/%d\n%H:%M' if intraday else '%m/%d'
+    date_labels = [df.index[i].strftime(date_fmt) for i in tick_positions]
     ax1.set_xticks(tick_positions)
     ax1.set_xticklabels(date_labels, color='white')
     ax2.set_xticks(tick_positions)

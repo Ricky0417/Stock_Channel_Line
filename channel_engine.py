@@ -47,13 +47,46 @@ class ChannelResult:
     is_stale_extrapolation: bool = False
 
 
+def is_intraday(df: pd.DataFrame) -> bool:
+    """資料是不是分K（index 帶有非 00:00 的時間）"""
+    if len(df) == 0:
+        return False
+    ts = df.index[-1]
+    return bool(getattr(ts, 'hour', 0) or getattr(ts, 'minute', 0))
+
+
+def _fmt_ts(ts) -> str:
+    """K棒時間的顯示格式：日K 'YYYY-MM-DD'，分K 'YYYY-MM-DD HH:MM'"""
+    if getattr(ts, 'hour', 0) or getattr(ts, 'minute', 0):
+        return ts.strftime('%Y-%m-%d %H:%M')
+    return ts.strftime('%Y-%m-%d')
+
+
+def find_pivots(df: pd.DataFrame, order: int, confirmed: bool = False) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    找高低轉折點（低點、高點的 iloc）。
+
+    argrelextrema 在資料尾端會把右邊不足 order 根K的位置也當成轉折點
+    （右側用自己補齊比較），例如最後一根K只要比前幾根高就會被當成高點，
+    隔天一漲就不是高點了，通道會跟著重畫。
+
+    confirmed=True 只保留右側至少有 order 根K的轉折點。只用在重新校正／
+    次通道（只看最近 40~60 根，尾端轉折點佔的權重大，最容易被拉歪）；
+    主通道維持原本作法——回測顯示主通道也套用的話，進場訊號少一半、
+    模擬交易報酬從 +1.57% 掉到 +0.96%（主通道錨點多、尾端單點影響小）。
+    """
+    last_confirmed = len(df) - 1 - order if confirmed else len(df) - 1
+    low_idx = argrelextrema(df['Low'].values, np.less_equal, order=order)[0]
+    high_idx = argrelextrema(df['High'].values, np.greater_equal, order=order)[0]
+    return low_idx[low_idx <= last_confirmed], high_idx[high_idx <= last_confirmed]
+
+
 def find_breakout_k(df: pd.DataFrame, order: int = 5) -> Tuple[Optional[int], str]:
     """
     找到關鍵K（突破/跌破的那根K）
     Returns: (breakout_index, trend_direction)
     """
-    low_idx = argrelextrema(df['Low'].values, np.less_equal, order=order)[0]
-    high_idx = argrelextrema(df['High'].values, np.greater_equal, order=order)[0]
+    low_idx, high_idx = find_pivots(df, order)
     
     if len(low_idx) < 3 or len(high_idx) < 3:
         return None, 'unknown'
@@ -90,14 +123,19 @@ def find_breakout_k(df: pd.DataFrame, order: int = 5) -> Tuple[Optional[int], st
         low_slope = 0
     
     # Determine trend
-    if low_slope > 0.3 and high_slope > 0:
+    # 舊版用「low_slope > 0.3」這種絕對價格門檻，但後面的 elif 會把同樣的情況
+    # 接走，門檻實際上從來沒有作用；結果是「低點墊高、高點下降」的收斂三角形
+    # 一律被判成多頭。這裡把斜率換算成「每根K佔股價的%」（不同價位的股票才能
+    # 比較），收斂時看哪一邊的斜率比較陡
+    scale = float(df['Close'].iloc[-60:].mean()) or 1.0
+    low_n = low_slope / scale * 100
+    high_n = high_slope / scale * 100
+    if low_n > 0 and high_n >= 0:
         trend = 'bullish'
-    elif high_slope < -0.3 and low_slope < 0:
+    elif high_n < 0 and low_n <= 0:
         trend = 'bearish'
-    elif low_slope > 0:
-        trend = 'bullish'
-    elif high_slope < 0:
-        trend = 'bearish'
+    elif low_n > 0 and high_n < 0:
+        trend = 'bullish' if low_n >= -high_n else 'bearish'
     else:
         # Fallback: use price position relative to recent range
         recent_range = df.iloc[-30:]
@@ -196,8 +234,7 @@ def calculate_channel(df: pd.DataFrame, order: int = 5) -> Optional[ChannelResul
     if breakout_idx is None:
         return None
     
-    low_idx = argrelextrema(df['Low'].values, np.less_equal, order=order)[0]
-    high_idx = argrelextrema(df['High'].values, np.greater_equal, order=order)[0]
+    low_idx, high_idx = find_pivots(df, order)
     
     last_idx = len(df) - 1
     
@@ -365,6 +402,17 @@ def touched_level_today(df, level_value, last_idx) -> bool:
     high = df['High'].iloc[last_idx]
     return low <= level_value <= high
 
+def _pick_anchors(anchors: list, max_points: int = 4) -> list:
+    """
+    擬合基準線用的錨點：關鍵K + 最近的 (max_points-1) 個轉折點。
+    舊版取「最早的 4 個」，時間一久線就跟現在的走勢脫節；改成保留起點、
+    其餘用最近的轉折點，線會跟著最新的回測低點/反彈高點走。
+    """
+    if len(anchors) <= max_points:
+        return list(anchors)
+    return [anchors[0]] + list(anchors[-(max_points - 1):])
+
+
 def calculate_bullish_channel(df, breakout_idx, low_idx, high_idx, last_idx) -> Optional[ChannelResult]:
     """多頭通道：低點連低點為基準線，等距往上"""
     
@@ -386,8 +434,8 @@ def calculate_bullish_channel(df, breakout_idx, low_idx, high_idx, last_idx) -> 
             return None
     
     # Fit support line
-    x_pts = np.array(support_anchors[:4], dtype=float)  # Max 4 points
-    y_pts = np.array([df['Low'].iloc[i] for i in support_anchors[:4]])
+    x_pts = np.array(_pick_anchors(support_anchors), dtype=float)  # Max 4 points
+    y_pts = np.array([df['Low'].iloc[i] for i in _pick_anchors(support_anchors)])
     
     if len(x_pts) >= 2:
         slope, intercept = np.polyfit(x_pts, y_pts, 1)
@@ -432,7 +480,7 @@ def calculate_bullish_channel(df, breakout_idx, low_idx, high_idx, last_idx) -> 
     signal, signal_text = get_bullish_signal_v2(
         df, slope, intercept, channel_width, last_idx, is_exhausted, breakout_idx)
 
-    anchor_points = [(i, df['Low'].iloc[i]) for i in support_anchors[:4]]
+    anchor_points = [(i, df['Low'].iloc[i]) for i in _pick_anchors(support_anchors)]
     
     return ChannelResult(
         trend='bullish',
@@ -440,7 +488,7 @@ def calculate_bullish_channel(df, breakout_idx, low_idx, high_idx, last_idx) -> 
         intercept=intercept,
         channel_width=channel_width,
         breakout_idx=breakout_idx,
-        breakout_date=df.index[breakout_idx].strftime('%Y-%m-%d'),
+        breakout_date=_fmt_ts(df.index[breakout_idx]),
         breakout_price=df['Low'].iloc[breakout_idx],
         anchor_points=anchor_points,
         current_line1=current_support,
@@ -515,7 +563,7 @@ def calculate_bearish_channel(df, breakout_idx, low_idx, high_idx, last_idx) -> 
                                 intercept=intercept_fb,
                                 channel_width=channel_width,
                                 breakout_idx=breakout_idx,
-                                breakout_date=df.index[breakout_idx].strftime('%Y-%m-%d'),
+                                breakout_date=_fmt_ts(df.index[breakout_idx]),
                                 breakout_price=df['High'].iloc[breakout_idx],
                                 anchor_points=[(breakout_idx, df['High'].iloc[breakout_idx])],
                                 current_line1=current_resist,
@@ -585,7 +633,7 @@ def calculate_bearish_channel(df, breakout_idx, low_idx, high_idx, last_idx) -> 
         intercept=intercept,
         channel_width=channel_width,
         breakout_idx=breakout_idx,
-        breakout_date=df.index[breakout_idx].strftime('%Y-%m-%d'),
+        breakout_date=_fmt_ts(df.index[breakout_idx]),
         breakout_price=df['High'].iloc[breakout_idx],
         anchor_points=anchor_points,
         current_line1=current_resist,
@@ -647,8 +695,7 @@ def try_secondary_channel(df: pd.DataFrame, primary_result: ChannelResult,
     secondary = None
     used_pivot_method = False
     try:
-        low_idx = argrelextrema(sub_df['Low'].values, np.less_equal, order=order)[0]
-        high_idx = argrelextrema(sub_df['High'].values, np.greater_equal, order=order)[0]
+        low_idx, high_idx = find_pivots(sub_df, order, confirmed=True)
 
         if len(low_idx) >= 2 and len(high_idx) >= 2:
             if new_trend == 'bearish':
@@ -697,7 +744,8 @@ def try_secondary_channel(df: pd.DataFrame, primary_result: ChannelResult,
         # 次要通道找不到是正常情況（資料不足），不應該讓主流程掛掉
         return None
 
-def channel_outside_ratio(df: pd.DataFrame, result: ChannelResult, lookback: int = 10) -> float:
+def channel_outside_ratio(df: pd.DataFrame, result: ChannelResult, lookback: int = 10,
+                          widths: int = 2) -> float:
     """
     計算「最近 lookback 根K線」中，收盤價已經跑出通道『順勢方向外側』的比例。
 
@@ -726,11 +774,11 @@ def channel_outside_ratio(df: pd.DataFrame, result: ChannelResult, lookback: int
         line_at_i = result.slope * i + result.intercept
         close = df['Close'].iloc[i]
         if result.trend == 'bullish':
-            outer_edge = line_at_i + 2 * result.channel_width  # R2
+            outer_edge = line_at_i + widths * result.channel_width  # R2（widths=1 → R1）
             if close > outer_edge:
                 outside_count += 1
         else:
-            outer_edge = line_at_i - 2 * result.channel_width  # S2
+            outer_edge = line_at_i - widths * result.channel_width  # S2（widths=1 → S1）
             if close < outer_edge:
                 outside_count += 1
 
@@ -762,7 +810,9 @@ def _refit_with_open_anchors(df: pd.DataFrame, result: ChannelResult) -> Optiona
         繼續使用，不影響主流程）
     """
     last_idx = len(df) - 1
-    idxs = sorted(set(int(i) for i, _ in result.anchor_points) | {int(result.breakout_idx), last_idx})
+    # 不把最後一根K當錨點：今天的開盤價還沒被後面走勢確認，放進來會讓基準線
+    # 每天被拉去穿過當天開盤價、整條通道天天重畫（例：8039 台虹）
+    idxs = sorted(set(int(i) for i, _ in result.anchor_points) | {int(result.breakout_idx)})
     idxs = [i for i in idxs if 0 <= i <= last_idx]
     if len(idxs) < 2:
         return None
@@ -805,7 +855,7 @@ def _refit_with_open_anchors(df: pd.DataFrame, result: ChannelResult) -> Optiona
 
             return ChannelResult(
                 trend='bullish', slope=slope, intercept=intercept, channel_width=channel_width,
-                breakout_idx=start_idx, breakout_date=df.index[start_idx].strftime('%Y-%m-%d'),
+                breakout_idx=start_idx, breakout_date=_fmt_ts(df.index[start_idx]),
                 breakout_price=df['Open'].iloc[start_idx], anchor_points=anchor_points,
                 current_line1=current_support, current_line2=current_r1, current_line3=current_r2,
                 signal=signal, signal_text=signal_text, position_pct=position_pct,
@@ -838,7 +888,7 @@ def _refit_with_open_anchors(df: pd.DataFrame, result: ChannelResult) -> Optiona
 
             return ChannelResult(
                 trend='bearish', slope=slope, intercept=intercept, channel_width=channel_width,
-                breakout_idx=start_idx, breakout_date=df.index[start_idx].strftime('%Y-%m-%d'),
+                breakout_idx=start_idx, breakout_date=_fmt_ts(df.index[start_idx]),
                 breakout_price=df['Open'].iloc[start_idx], anchor_points=anchor_points,
                 current_line1=current_resist, current_line2=current_s1, current_line3=current_s2,
                 signal=signal, signal_text=signal_text, position_pct=position_pct,
@@ -901,7 +951,7 @@ def _fit_regression_channel(df: pd.DataFrame, trend: str, start_idx: int, last_i
 
         return ChannelResult(
             trend='bullish', slope=slope, intercept=intercept, channel_width=channel_width,
-            breakout_idx=start_idx, breakout_date=df.index[start_idx].strftime('%Y-%m-%d'),
+            breakout_idx=start_idx, breakout_date=_fmt_ts(df.index[start_idx]),
             breakout_price=df['Open'].iloc[start_idx], anchor_points=anchor_points,
             current_line1=current_support, current_line2=current_r1, current_line3=current_r2,
             signal=signal, signal_text=signal_text, position_pct=position_pct,
@@ -937,7 +987,7 @@ def _fit_regression_channel(df: pd.DataFrame, trend: str, start_idx: int, last_i
 
         return ChannelResult(
             trend='bearish', slope=slope, intercept=intercept, channel_width=channel_width,
-            breakout_idx=start_idx, breakout_date=df.index[start_idx].strftime('%Y-%m-%d'),
+            breakout_idx=start_idx, breakout_date=_fmt_ts(df.index[start_idx]),
             breakout_price=df['Open'].iloc[start_idx], anchor_points=anchor_points,
             current_line1=current_resist, current_line2=current_s1, current_line3=current_s2,
             signal=signal, signal_text=signal_text, position_pct=position_pct,
@@ -995,8 +1045,7 @@ def try_realign_channel(df: pd.DataFrame, primary_result: ChannelResult,
     realigned = None
     used_pivot_method = False
     try:
-        low_idx = argrelextrema(sub_df['Low'].values, np.less_equal, order=order)[0]
-        high_idx = argrelextrema(sub_df['High'].values, np.greater_equal, order=order)[0]
+        low_idx, high_idx = find_pivots(sub_df, order, confirmed=True)
 
         if len(low_idx) >= 2 and len(high_idx) >= 2:
             if primary_result.trend == 'bullish':
@@ -1043,7 +1092,7 @@ def try_realign_channel(df: pd.DataFrame, primary_result: ChannelResult,
         return None
 
 
-def is_long_term_choppy(df: pd.DataFrame, lookback: int = 120, efficiency_threshold: float = 0.25) -> bool:
+def is_long_term_choppy(df: pd.DataFrame, lookback: int = 120, efficiency_threshold: float = 0.04) -> bool:
     """
     判斷「長期」（預設最近120根K，約半年）走勢是不是比較像區間盤整，
     而不是走出一段有效的趨勢。
@@ -1064,8 +1113,10 @@ def is_long_term_choppy(df: pd.DataFrame, lookback: int = 120, efficiency_thresh
     Args:
         df: 完整日K資料
         lookback: 要往回看多少根K棒（預設120根，約半年交易日）
-        efficiency_threshold: 效率係數低於這個門檻，視為長期偏區間整理
-            （0.25 是技術分析上常見、判斷「弱趨勢/盤整」的經驗值）
+        efficiency_threshold: 效率係數低於這個門檻，視為長期偏區間整理。
+            原本用 0.25，但台股 120 日效率係數中位數只有約 0.085，0.25 會讓 94%
+            的股票都被標成「區間整理」，提醒失去意義。改用 0.04（約最低 25%）：
+            回測中這一組多頭通道的超額報酬接近 0，效率係數越高趨勢越可靠
 
     Returns:
         True 代表長期比較像區間整理，呼叫端可以加註提醒；
@@ -1137,11 +1188,21 @@ def extend_channel_to_now(df: pd.DataFrame, template: ChannelResult, last_idx: i
     eval_idx = min(last_idx, last_anchor_idx + int(max_extrapolate))
     is_stale = eval_idx < last_idx
 
+    # 訊號/力竭判斷一律用「今天」(last_idx) 的K棒去評估。
+    # 封頂時，線在 eval_idx 之後就凍結不再外推，等同於一條水平線，
+    # 所以評估用的線改成 slope=0、價位固定在封頂值；沒封頂時就是原本的線。
+    # （舊版直接把 eval_idx 當成「今天」傳進去，結果價格用今天的收盤，
+    # 方向/是否觸及中軌卻是看 eval_idx 那天的K棒，時間點互相錯開）
+    if is_stale:
+        eval_slope, eval_intercept = 0.0, slope * eval_idx + intercept
+    else:
+        eval_slope, eval_intercept = slope, intercept
+
     try:
         if template.trend == 'bullish':
             is_exhausted, is_weak, peak_iloc, peak_pct = check_bullish_exhaustion(
-                df, slope, intercept, width, template.breakout_idx, eval_idx)
-            signal, signal_text = get_bullish_signal_v2(df, slope, intercept, width, eval_idx, is_exhausted, template.breakout_idx)
+                df, eval_slope, eval_intercept, width, template.breakout_idx, last_idx)
+            signal, signal_text = get_bullish_signal_v2(df, eval_slope, eval_intercept, width, last_idx, is_exhausted, template.breakout_idx)
 
             current_support = slope * eval_idx + intercept
             current_r1 = current_support + width
@@ -1162,8 +1223,8 @@ def extend_channel_to_now(df: pd.DataFrame, template: ChannelResult, last_idx: i
             )
         else:
             is_exhausted, is_weak, trough_iloc, trough_pct = check_bearish_exhaustion(
-                df, slope, intercept, width, template.breakout_idx, eval_idx)
-            signal, signal_text = get_bearish_signal_v2(df, slope, intercept, width, eval_idx, is_exhausted, template.breakout_idx)
+                df, eval_slope, eval_intercept, width, template.breakout_idx, last_idx)
+            signal, signal_text = get_bearish_signal_v2(df, eval_slope, eval_intercept, width, last_idx, is_exhausted, template.breakout_idx)
 
             current_resist = slope * eval_idx + intercept
             current_s1 = current_resist - width
@@ -1379,7 +1440,7 @@ def get_bullish_signal_v2(df, slope, intercept, channel_width, last_idx,
     if near_r1:
         if get_bullish_pullback_strength(df, slope, intercept, channel_width, breakout_idx, last_idx):
             return 'sell_strong', '⚠️ 已接近多頭上軌，但近期拉回未跌破中軌顯示偏強，可留意突破續抱、不急停利'
-        return 'sell', '⚠️ 已接近多頭上軌，停利出場或放空'
+        return 'sell', '⚠️ 已接近多頭上軌，可分批停利（多頭通道內不建議放空）'
 
     # 3) 接近下軌（±near_frac，以通道寬度為單位）：前波反彈連中軌都沒摸到
     #    （力竭）的話，下軌不再是買點，改為觀望
@@ -1517,29 +1578,280 @@ def get_bearish_signal_v2(df, slope, intercept, channel_width, last_idx,
         return 'neutral', '📊 通道中間，持空續抱或觀望'
 
 
-def get_bullish_signal(position_pct, price, support, r1) -> Tuple[str, str]:
-    """多頭訊號判斷（舊版，保留給需要單純用通道%位置判斷的地方相容使用）"""
-    if position_pct <= 10:
-        return 'buy', '✅ 接近支撐下軌，可以買進'
-    elif position_pct >= 90:
-        return 'sell', '⚠️ 接近壓力上軌，停利出場'
-    elif position_pct <= 25:
-        return 'watch_buy', '👀 靠近支撐，觀察買進機會'
-    elif position_pct >= 75:
-        return 'watch_sell', '👀 靠近壓力，注意停利'
-    else:
-        return 'neutral', '📊 通道中間，持股續抱或觀望'
 
 
-def get_bearish_signal(position_pct, price, resist, s1) -> Tuple[str, str]:
-    """空頭訊號判斷（舊版，保留給需要單純用通道%位置判斷的地方相容使用）"""
-    if position_pct <= 10:
-        return 'short', '🔻 接近壓力上軌，可以放空'
-    elif position_pct >= 90:
-        return 'cover', '💰 接近支撐下軌，回補停利'
-    elif position_pct <= 25:
-        return 'watch_short', '👀 靠近壓力，觀察放空機會'
-    elif position_pct >= 75:
-        return 'watch_cover', '👀 靠近支撐，注意回補'
+# ──────────────────────────────────────────────────────────────────────────
+# 對外的統一入口：手動查詢、觀察清單掃描、回測都走這裡，
+# 確保三個地方「最後採用哪條通道、哪個訊號」的判斷完全一致
+# ──────────────────────────────────────────────────────────────────────────
+
+# 判斷「原通道是否已經跟不上走勢」的參數：
+# 最近 CHANNEL_STALE_LOOKBACK 根K棒中，收盤價落在通道外側的比例
+# 達到 CHANNEL_STALE_THRESHOLD 以上，就視為原通道太平緩、需要重新校正
+CHANNEL_STALE_LOOKBACK = 10
+CHANNEL_STALE_THRESHOLD = 0.6
+
+# 加速偵測（第二道）：通道太寬時，價格加速後只會落在中段之外（空頭跌破 S1／
+# 多頭站上 R1），永遠碰不到 S2/R2，上面那道檢查就不會觸發（例：8039 台虹，
+# 通道寬 84 元、超過股價一半）。最近 CHANNEL_STALE_LOOKBACK 根有一定比例
+# 落在中段之外，且近期重新擬合出的斜率比原通道陡 ACCEL_SLOPE_RATIO 倍以上，
+# 才改用新通道——只是「偏向一側」但斜率沒變的，維持原通道。
+ACCEL_MID_THRESHOLD = 0.6
+ACCEL_SLOPE_RATIO = 1.5
+
+# 主通道已經被跌破/突破（含力竭變體）
+BROKEN_SIGNALS = frozenset({'breakdown', 'breakout_up', 'exhaustion', 'reverse_exhaustion'})
+
+# 可以直接進場的訊號（會附上停損/目標/風報比）
+LONG_ENTRY_SIGNALS = frozenset({'buy', 'buy_mid'})
+SHORT_ENTRY_SIGNALS = frozenset({'short', 'short_strong', 'short_mid'})
+ENTRY_SIGNALS = LONG_ENTRY_SIGNALS | SHORT_ENTRY_SIGNALS
+
+# 需要採取動作的訊號（進場、停利、停損、力竭觀望）
+ACTION_SIGNALS = ENTRY_SIGNALS | BROKEN_SIGNALS | frozenset({
+    'sell', 'sell_strong', 'cover',
+    'watch_exhaustion', 'watch_reverse_exhaustion',
+})
+
+# 只需要留意、還不用動作的訊號
+WATCH_SIGNALS = frozenset({
+    'watch_sell', 'watch_breakdown', 'watch_cover', 'watch_breakout',
+    'watch_reversal_up', 'watch_reversal_down',
+    'watch_buy_weak', 'sell_trend',
+})
+
+# 動能過濾（依 backtest_channel.py 回測結果，2025/01~2026/10、約 790 檔）：
+# - 多頭下軌買點：股價在季線(MA60)之上、且近 20 日上漲時，10 日超額報酬約 +0.5%；
+#   其餘情況（季線下或近 20 日下跌）約 -0.4%，等於接刀，兩個年度結果一致
+# - 多頭上軌停利：股價高於季線 10% 以上的強勢股，觸上軌後 10 日仍有約 +1.1% 超額報酬，
+#   這時喊停利/放空是反向操作；較弱的股票觸上軌後才真的轉弱
+MOMENTUM_MA = 60
+MOMENTUM_LOOKBACK = 20
+STRONG_ABOVE_MA_PCT = 10.0
+
+# 訊號判定「跌破/突破」的距離（跟 get_*_signal_v2 的 near_frac 一致），盤中觸價提醒也用這個
+BREAK_FRAC = 0.15
+# 停損距離（通道寬的倍數）。回測比較 0.15 / 0.3 / 0.5：
+# 0.15（≈跌破線本身，中位停損約 2%）有 75% 的單被洗出、勝率 23%；
+# 0.3（中位停損約 3.8%）停損率 62%、勝率 33%；0.5 勝率 43% 但單筆虧損更大。
+# 三者每日平均報酬差不多，取 0.3 兼顧實用性與單筆風險
+STOP_FRAC = 0.3
+
+
+def get_effective_channel(df: pd.DataFrame):
+    """
+    計算通道，並自動偵測「原通道是否已經跟不上走勢」，分兩種情況處理：
+
+    情況1（還在原方向內，走勢正在加速）：噴出股斜率突然加速，用
+    channel_outside_ratio 偵測到後，改用 try_realign_channel 只拿最近一段
+    資料重新擬合，取代掉太平緩的舊通道。
+
+    情況2（已經跌破/突破）：緩漲 → 加速噴出 → 急殺 三段式走勢，用
+    rebase_broken_channel 回頭檢查崩跌前是否曾經加速過，如果有，改用
+    「校正後、延伸到今天」的陡峭通道取代原本太平緩的通道。
+
+    Returns:
+        (result, old_result)：old_result 是情況1被取代掉的舊通道（疊圖對照用），
+        其他情況為 None
+    """
+    result = calculate_channel(df)
+    if result is None:
+        return None, None
+
+    outside_ratio = channel_outside_ratio(df, result, lookback=CHANNEL_STALE_LOOKBACK)
+    if outside_ratio >= CHANNEL_STALE_THRESHOLD:
+        realigned = try_realign_channel(df, result)
+        if realigned is not None:
+            return realigned, result
+    elif channel_outside_ratio(df, result, lookback=CHANNEL_STALE_LOOKBACK,
+                               widths=1) >= ACCEL_MID_THRESHOLD:
+        realigned = try_realign_channel(df, result)
+        if (realigned is not None and realigned.trend == result.trend
+                and realigned.slope * result.slope > 0
+                and abs(realigned.slope) >= ACCEL_SLOPE_RATIO * abs(result.slope)):
+            return realigned, result
+
+    if result.signal in BROKEN_SIGNALS:
+        rebased = rebase_broken_channel(df, result,
+                                         stale_lookback=CHANNEL_STALE_LOOKBACK,
+                                         stale_threshold=CHANNEL_STALE_THRESHOLD)
+        if rebased is not None:
+            result = rebased
+
+    return result, None
+
+
+def get_next_day_levels(result: ChannelResult) -> Tuple[float, float, float]:
+    """
+    「隔一個交易日」的三條通道線位置（Support/R1/R2 或 Resistance/S1/S2）。
+    通道是等距平行線，隔一天只是沿著斜率再推一根K棒；外推已封頂
+    （is_stale_extrapolation）的通道則維持凍結值，不再往外推。
+    """
+    delta = 0.0 if result.is_stale_extrapolation else result.slope
+    return (
+        result.current_line1 + delta,
+        result.current_line2 + delta,
+        result.current_line3 + delta,
+    )
+
+
+@dataclass
+class TradePlan:
+    """進場訊號的具體操作計畫（價位皆為隔一交易日的通道位置）"""
+    side: str        # 'long' / 'short'
+    entry: float     # 參考進場價（今日收盤）
+    stop: float      # 停損價
+    target: float    # 第一目標價
+    rr: float        # 風險報酬比 = 潛在獲利 / 潛在虧損（<=0 代表價位已失效）
+
+    @property
+    def risk_pct(self) -> float:
+        return abs(self.entry - self.stop) / self.entry * 100 if self.entry else 0.0
+
+    @property
+    def reward_pct(self) -> float:
+        return abs(self.target - self.entry) / self.entry * 100 if self.entry else 0.0
+
+
+def build_trade_plan(result: ChannelResult, signal: str, entry: float) -> Optional[TradePlan]:
+    """
+    把進場訊號轉成「進場/停損/目標/風報比」：
+    - 下軌買進（buy）：停損 = 支撐 − 0.15 通道寬（再跌就會被判成跌破），目標 = R1
+    - 中軌買進（buy_mid）：停損 = 中軌 − 0.15 通道寬（訊號本身就寫「跌破中軌出場」），目標 = R1
+    - 空方對稱：上軌放空停損 = 壓力 + 0.15 通道寬，中軌放空停損 = 中軌 + 0.15 通道寬，目標 = S1
+    非進場訊號回傳 None。
+    """
+    if signal not in ENTRY_SIGNALS or result.channel_width <= 0 or entry <= 0:
+        return None
+
+    w = result.channel_width
+    l1, l2, _ = get_next_day_levels(result)
+    mid = (l1 + l2) / 2
+
+    if signal in LONG_ENTRY_SIGNALS and result.trend == 'bullish':
+        base = mid if signal == 'buy_mid' else l1
+        stop = base - STOP_FRAC * w
+        target = l2
+        risk, reward = entry - stop, target - entry
+        side = 'long'
+    elif signal in SHORT_ENTRY_SIGNALS and result.trend == 'bearish':
+        base = mid if signal == 'short_mid' else l1
+        stop = base + STOP_FRAC * w
+        target = l2
+        risk, reward = stop - entry, entry - target
+        side = 'short'
     else:
-        return 'neutral', '📊 通道中間，持空續抱或觀望'
+        return None
+
+    rr = reward / risk if (risk > 0 and reward > 0) else 0.0
+    return TradePlan(side=side, entry=entry, stop=stop, target=target, rr=rr)
+
+
+@dataclass
+class ChannelAnalysis:
+    """一次完整分析的結果"""
+    result: ChannelResult                  # 主通道（已經過加速校正/崩跌回溯）
+    old_result: Optional[ChannelResult]    # 加速時被取代掉的舊通道（疊圖對照）
+    secondary: Optional[ChannelResult]     # 主通道跌破/突破後找到的反向新通道
+    effective: ChannelResult               # 實際決定操作建議的那條通道
+    choppy: bool                           # 長期（近半年）偏區間整理
+    plan: Optional[TradePlan]              # 進場訊號的操作計畫
+
+    @property
+    def signal(self) -> str:
+        return self.effective.signal
+
+    @property
+    def signal_text(self) -> str:
+        return self.effective.signal_text
+
+    @property
+    def trend(self) -> str:
+        return self.effective.trend
+
+    @property
+    def uses_secondary(self) -> bool:
+        return self.secondary is not None
+
+    @property
+    def overlay(self) -> Tuple[Optional[ChannelResult], str]:
+        """圖上要用橘色虛線疊加的通道，以及標籤前綴（'原' 或 '新'）"""
+        if self.old_result is not None:
+            return self.old_result, '原'
+        if self.secondary is not None:
+            return self.secondary, '新'
+        return None, '新'
+
+
+def momentum_state(df: pd.DataFrame) -> Tuple[float, float]:
+    """(收盤相對季線的乖離%, 近 20 日漲跌%)；資料不足時回傳 (nan, nan)"""
+    closes = df['Close']
+    if len(closes) < MOMENTUM_MA or len(closes) <= MOMENTUM_LOOKBACK:
+        return float('nan'), float('nan')
+    ma = closes.iloc[-MOMENTUM_MA:].mean()
+    vs_ma = (closes.iloc[-1] / ma - 1) * 100
+    past = (closes.iloc[-1] / closes.iloc[-1 - MOMENTUM_LOOKBACK] - 1) * 100
+    return float(vs_ma), float(past)
+
+
+def apply_momentum_filter(df: pd.DataFrame, result: ChannelResult) -> ChannelResult:
+    """
+    用個股動能修正通道訊號（理由見 MOMENTUM_MA 上方的回測說明）：
+    - buy：季線下或近 20 日下跌 → 降級為 watch_buy_weak（不給進場計畫）
+    - sell：高於季線 10% 以上 → 改為 sell_trend（分批停利、不急全出）
+    回傳新的 ChannelResult（不改動原物件），其他訊號原樣回傳。
+    """
+    from dataclasses import replace
+    vs_ma, past = momentum_state(df)
+    if np.isnan(vs_ma):
+        return result
+
+    intraday = is_intraday(df)
+    if result.signal == 'buy' and (vs_ma <= 0 or past <= 0):
+        if intraday:
+            reason = (f'價格在 {MOMENTUM_MA} 根均線之下' if vs_ma <= 0
+                      else f'近 {MOMENTUM_LOOKBACK} 根K下跌{past:.1f}%')
+            text = f'👀 已接近多頭下軌，但{reason}，動能偏弱，等站回均線、止跌轉強再進場'
+        else:
+            reason = '股價在季線之下' if vs_ma <= 0 else f'近{MOMENTUM_LOOKBACK}日下跌{past:.1f}%'
+            text = (f'👀 已接近多頭下軌，但{reason}，回測顯示這種下軌買點沒有優勢，'
+                    f'等站回季線、止跌轉強再進場')
+        return replace(result, signal='watch_buy_weak', signal_text=text)
+    if result.signal == 'sell' and vs_ma >= STRONG_ABOVE_MA_PCT:
+        ma_name = f'{MOMENTUM_MA} 根均線' if intraday else '季線'
+        backtest = '' if intraday else '回測顯示續強機率高，'
+        return replace(result, signal='sell_trend',
+                       signal_text=f'⚠️ 已接近多頭上軌，但個股強勢（高於{ma_name}{vs_ma:.0f}%），'
+                                   f'{backtest}可小量分批停利、不急全出，切勿放空')
+    return result
+
+
+def analyze_channel(df: pd.DataFrame) -> Optional[ChannelAnalysis]:
+    """
+    完整分析流程（手動查詢、掃描、回測共用）：
+    1. get_effective_channel 算出主通道（含加速校正/崩跌回溯）
+    2. 主通道已經跌破/突破時，嘗試找反向新通道；找到的話操作建議改用新通道的訊號
+       （主通道的「已跌破」只在跌破當下有意義，之後每天重複同一句就是落後資訊）
+    3. 進場訊號附上停損/目標/風報比
+    """
+    result, old_result = get_effective_channel(df)
+    if result is None:
+        return None
+
+    secondary = None
+    if old_result is None and result.signal in BROKEN_SIGNALS:
+        secondary = try_secondary_channel(df, result)
+
+    effective = secondary if secondary is not None else result
+    effective = apply_momentum_filter(df, effective)
+    entry = float(df['Close'].iloc[-1])
+    plan = build_trade_plan(effective, effective.signal, entry)
+
+    return ChannelAnalysis(
+        result=result,
+        old_result=old_result,
+        secondary=secondary,
+        effective=effective,
+        choppy=is_long_term_choppy(df),
+        plan=plan,
+    )

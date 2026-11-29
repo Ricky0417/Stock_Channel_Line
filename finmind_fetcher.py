@@ -163,9 +163,15 @@ def fetch_stock_ohlc(
     end_date: Optional[str] = None,
     token: Optional[str] = None,
     lookback_days: int = 180,
+    adjusted: bool = True,
 ) -> pd.DataFrame:
     """
     從 FinMind 抓取台股日線 OHLCV 資料
+
+    adjusted=True（預設）用還原股價 TaiwanStockPriceAdj：除權息缺口會被還原，
+    不會讓「低點連低點」的支撐線在除息日被誤判成跌破。還原只會調整「過去」的
+    價格，最近一次除權息之後的價格跟實際成交價相同，所以通道線換算到今天/明天的
+    價位可以直接拿來對照盤面。還原資料抓不到時（例如方案不支援）自動退回未還原。
 
     Args:
         stock_id: 股票代號，例如 '2408'
@@ -194,9 +200,19 @@ def fetch_stock_ohlc(
     if start_date is None:
         start_date = (datetime.now() - timedelta(days=lookback_days)).strftime("%Y-%m-%d")
 
+    if adjusted:
+        try:
+            return _fetch_price_dataset("TaiwanStockPriceAdj", stock_id, start_date, end_date, token)
+        except Exception:
+            pass  # 退回未還原股價
+    return _fetch_price_dataset("TaiwanStockPrice", stock_id, start_date, end_date, token)
+
+
+def _fetch_price_dataset(dataset: str, stock_id: str, start_date: str, end_date: str,
+                         token: str) -> pd.DataFrame:
     headers = {"Authorization": f"Bearer {token}"}
     params = {
-        "dataset": "TaiwanStockPrice",
+        "dataset": dataset,
         "data_id": stock_id,
         "start_date": start_date,
         "end_date": end_date,
@@ -366,6 +382,92 @@ def fetch_stock_ohlc_with_realtime(
     df.index.name = 'Date'
 
     return df, True, snapshot
+
+
+# ===== 分K（TaiwanStockKBar：1分K，一次只能抓一天）=====
+INTRADAY_MINUTES_PER_DAY = 270      # 09:00 ~ 13:30
+INTRADAY_TARGET_BARS = 130          # 跟日K差不多的K棒數（日K約 120 根），通道參數才通用
+
+
+def _fetch_kbar_day(stock_id: str, date: str, token: str) -> pd.DataFrame:
+    """抓某一天的 1 分K；非交易日回傳空 DataFrame"""
+    headers = {"Authorization": f"Bearer {token}"}
+    params = {"dataset": "TaiwanStockKBar", "data_id": stock_id, "start_date": date}
+    resp = requests.get(FINMIND_API_URL, headers=headers, params=params, timeout=15)
+    if resp.status_code != 200:
+        raise ValueError(f"FinMind 分K回應錯誤 (HTTP {resp.status_code}): {resp.text[:200]}")
+    data = resp.json().get("data", [])
+    if not data:
+        return pd.DataFrame()
+    d = pd.DataFrame(data)
+    d = d[d["date"] == date]
+    if d.empty:
+        return d
+    d["Date"] = pd.to_datetime(d["date"] + " " + d["minute"])
+    return d.rename(columns={"open": "Open", "high": "High", "low": "Low",
+                             "close": "Close", "volume": "Volume"})
+
+
+def _resample_session(df_1m: pd.DataFrame, minutes: int) -> pd.DataFrame:
+    """1分K → N分K（只取一般盤 09:00~13:30；13:30 收盤集合競價併入最後一根）"""
+    df = df_1m.set_index("Date").sort_index()
+    t = df.index.time
+    df = df[(t >= pd.Timestamp("09:00").time()) & (t <= pd.Timestamp("13:30").time())]
+    # 13:30 那筆是收盤集合競價，歸到 13:25/13:15 那根，不要自己單獨成一根K
+    idx = df.index.where(df.index.time != pd.Timestamp("13:30").time(),
+                         df.index - pd.Timedelta(minutes=1))
+    df.index = idx
+    out = df.resample(f"{minutes}min", label="left", closed="left").agg(
+        {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"})
+    out = out.dropna(subset=["Open"])
+    out.index.name = "Date"
+    return out[["Open", "High", "Low", "Close", "Volume"]].astype(float)
+
+
+def fetch_stock_intraday(stock_id: str, minutes: int, token: Optional[str] = None,
+                         target_bars: int = INTRADAY_TARGET_BARS) -> pd.DataFrame:
+    """
+    台股分K（5/15 分K等），用 FinMind 1 分K 合成。
+
+    FinMind 分K一次只能抓一天，所以往回列出最近幾個平日、平行抓，留下有資料的
+    最近 N 個交易日（N = 湊滿 target_bars 根所需天數，5分K 約 3 天、15分K 約 8 天）。
+
+    Returns:
+        DataFrame，index 為 K 棒起始時間，欄位 Open/High/Low/Close/Volume
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    import math
+
+    token = token or os.environ.get("FINMIND_TOKEN")
+    if not token:
+        raise ValueError("缺少 FinMind API token")
+
+    bars_per_day = INTRADAY_MINUTES_PER_DAY // minutes
+    need_days = math.ceil(target_bars / bars_per_day)
+
+    frames = {}
+    day = datetime.now().date()
+    checked = 0
+    # 最多往回找 need_days*2+10 個平日（涵蓋連假）
+    while len(frames) < need_days and checked < need_days * 2 + 10:
+        batch = []
+        while len(batch) < need_days - len(frames) + 2:
+            if day.weekday() < 5:
+                batch.append(day.strftime("%Y-%m-%d"))
+            day -= timedelta(days=1)
+        checked += len(batch)
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            for date, d in zip(batch, ex.map(lambda x: _fetch_kbar_day(stock_id, x, token), batch)):
+                if not d.empty:
+                    frames[date] = d
+
+    if not frames:
+        raise ValueError(f"FinMind 沒有回傳 {stock_id} 的分K資料")
+
+    dates = sorted(frames)[-need_days:]
+    df_1m = pd.concat([frames[d] for d in dates], ignore_index=True)
+    out = _resample_session(df_1m, minutes)
+    return out[out["Open"] > 0]
 
 
 def fetch_futures_ohlc(
