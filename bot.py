@@ -35,7 +35,7 @@ from finmind_fetcher import (
     fetch_stock_ohlc, fetch_stock_ohlc_with_realtime, fetch_stock_name,
     fetch_futures_ohlc, is_futures_keyword, get_futures_info,
     search_stock_by_name, fetch_realtime_snapshot, fetch_stock_intraday,
-    get_index_id, INDEX_NAMES,
+    get_index_id, INDEX_NAMES, SCALP_DAYS,
 )
 from predict_engine import init_engine, get_engine
 
@@ -269,6 +269,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• 輸入股號/股名 → 畫日K圖\n"
         "• 輸入「加權」「大盤」「櫃買」→ 指數日K圖\n"
         "• <code>/5min 股號</code>、<code>/15min 股號</code> → 畫5分K／15分K通道（約近4天／8天）\n"
+        "• 後面加「短」（例：<code>/5min 8039 短</code>）→ 極短線模式：只看近1~2天、抓最近這一段的通道\n"
         "• <code>/watch 股號</code> → 加入觀察\n"
         "• <code>/unwatch 股號</code> → 移除觀察\n"
         "• <code>/list</code> → 觀察清單\n"
@@ -277,7 +278,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
-def _build_analysis_reply(text: str, minutes: Optional[int] = None):
+def _build_analysis_reply(text: str, minutes: Optional[int] = None, scalp: bool = False):
     """
     analyze_stock 的同步部分（抓資料、算通道、畫圖），在背景執行緒跑。
     minutes=None 為日K；5/15 等為分K（用 FinMind 1分K 合成）。
@@ -285,7 +286,8 @@ def _build_analysis_reply(text: str, minutes: Optional[int] = None):
     """
     if minutes:
         try:
-            df = fetch_stock_intraday(text, minutes, token=FINMIND_TOKEN)
+            df = fetch_stock_intraday(text, minutes, token=FINMIND_TOKEN,
+                                      days=SCALP_DAYS.get(minutes) if scalp else None)
         except Exception as e:
             logger.error(f"Intraday fetch error for {text}: {e}")
             return f"❌ 抓不到 {text} 的{minutes}分K：{e}", None, None
@@ -305,7 +307,7 @@ def _build_analysis_reply(text: str, minutes: Optional[int] = None):
     if df is None or len(df) < 30:
         return f"❌ 找不到 {text} 的資料，或資料不足", None, None
 
-    analysis = analyze_channel(df, params_for(minutes))
+    analysis = analyze_channel(df, params_for(minutes, scalp))
     if analysis is None:
         return f"❌ 無法計算 {text} 的通道（資料不足或趨勢不明確）", None, None
 
@@ -313,7 +315,7 @@ def _build_analysis_reply(text: str, minutes: Optional[int] = None):
     overlay, overlay_label = analysis.overlay
 
     # 日K / 分K 的用語
-    tf_label = f" {minutes}分K" if minutes else ""
+    tf_label = (f" {minutes}分K" + (" 極短線" if scalp else "")) if minutes else ""
     next_label = "下一根K" if minutes else "隔一交易日"
     close_label = "最新價" if minutes else "收盤"
     pos_label = "目前位置" if minutes else "今日收盤位置"
@@ -450,6 +452,7 @@ async def analyze_stock(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 INTRADAY_COMMANDS = {'5min': 5, '15min': 15}
+SCALP_WORDS = {'短', '極短', '極短線', 's', 'scalp'}   # /5min 8039 短
 
 
 async def intraday_analyze(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -463,15 +466,20 @@ async def intraday_analyze(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"用法：<code>/{command} 8039</code> 或 <code>/{command} 台虹</code>", parse_mode='HTML')
         return
 
-    query = " ".join(context.args).strip()
+    args = list(context.args)
+    scalp = len(args) > 1 and args[-1].lower() in SCALP_WORDS
+    if scalp:
+        args = args[:-1]
+    query = " ".join(args).strip()
     code = await asyncio.to_thread(resolve_stock_code, query)
     if code is None:
         await update.message.reply_text(f"❌ 找不到股票：{query}")
         return
 
-    await update.message.reply_text(f"⏳ 分析 {code} {minutes}分K 中...")
+    mode = " 極短線" if scalp else ""
+    await update.message.reply_text(f"⏳ 分析 {code} {minutes}分K{mode} 中...")
     try:
-        err, chart_buf, caption = await asyncio.to_thread(_build_analysis_reply, code, minutes)
+        err, chart_buf, caption = await asyncio.to_thread(_build_analysis_reply, code, minutes, scalp)
         if err:
             await update.message.reply_text(err)
             return
@@ -833,8 +841,8 @@ async def review_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # 在 Telegram 輸入「/」時跳出的指令選單（指令名稱限小寫英數與底線，說明最多 256 字）
 BOT_COMMANDS = [
     ("help", "使用說明（通道邏輯、訊號規則、指令）"),
-    ("5min", "5分K通道，例：/5min 8039、/5min 加權（約近4天）"),
-    ("15min", "15分K通道，例：/15min 台虹、/15min 櫃買（約近8天）"),
+    ("5min", "5分K通道，例：/5min 8039（近4天）；/5min 8039 短 → 極短線（近2天）"),
+    ("15min", "15分K通道，例：/15min 台虹（近8天）；/15min 台虹 短 → 極短線（近3天）"),
     ("watch", "加入觀察清單，例：/watch 2408 或 /watch 南亞科"),
     ("unwatch", "移出觀察清單，例：/unwatch 2408"),
     ("list", "查看觀察清單"),

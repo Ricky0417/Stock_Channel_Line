@@ -649,7 +649,7 @@ def calculate_bearish_channel(df, breakout_idx, low_idx, high_idx, last_idx) -> 
 
 
 def try_secondary_channel(df: pd.DataFrame, primary_result: ChannelResult,
-                           order: int = 3, recent_window: int = 60):
+                           order: int = 3, recent_window: int = 60, open_refit: bool = True):
     """
     當主要通道被跌破/突破時（例如多頭已跌破支撐超過3%），嘗試只用
     「最近一段資料」去找出是否已經開始形成一個新的反向通道
@@ -720,7 +720,7 @@ def try_secondary_channel(df: pd.DataFrame, primary_result: ChannelResult,
             secondary = _fit_regression_channel(sub_df, new_trend, fallback_start, last_idx)
         except Exception:
             secondary = None
-    elif used_pivot_method:
+    elif used_pivot_method and open_refit:
         # 點對點方式找到的轉折K棒，基準線改用開盤價重新擬合
         refitted = _refit_with_open_anchors(sub_df, secondary)
         if refitted is not None:
@@ -998,7 +998,7 @@ def _fit_regression_channel(df: pd.DataFrame, trend: str, start_idx: int, last_i
 
 
 def try_realign_channel(df: pd.DataFrame, primary_result: ChannelResult,
-                         order: int = 3, recent_window: int = 40):
+                         order: int = 3, recent_window: int = 40, open_refit: bool = True):
     """
     當 channel_outside_ratio 判斷原通道已經跟不上走勢時，只用「最近一段資料」
     重新找一次『同方向』（多頭→多頭／空頭→空頭）的通道，取代掉太平緩、已經
@@ -1068,7 +1068,7 @@ def try_realign_channel(df: pd.DataFrame, primary_result: ChannelResult,
             realigned = _fit_regression_channel(sub_df, primary_result.trend, 0, last_idx)
         except Exception:
             realigned = None
-    elif used_pivot_method:
+    elif used_pivot_method and open_refit:
         # 點對點方式找到的轉折K棒，基準線改用開盤價重新擬合
         # （找不到就退回原本影線版本的 realigned，不影響主流程）
         refitted = _refit_with_open_anchors(sub_df, realigned)
@@ -1735,6 +1735,8 @@ class ChannelParams:
     stale_lookback: int = CHANNEL_STALE_LOOKBACK
     width_pct: Optional[float] = None   # None=用起點後第一個轉折點量寬度（日K原作法）
     fix_slope_mismatch: bool = False    # 多頭通道往下斜／空頭往上斜時改判反方向（分K用）
+    open_refit: bool = True             # 重新校正/次通道的基準線改用開盤價（日K跳空用；極短線用影線）
+    regression_fallback: bool = False   # 轉折點法算不出通道時，改用後半段資料做回歸通道（分K用）
 
 
 DAILY_PARAMS = ChannelParams()
@@ -1746,13 +1748,26 @@ DAILY_PARAMS = ChannelParams()
 # 通道失效（已跌破/突破）比例 50→42%、46→38%，進場訊號模擬交易也較好。
 # 抓幾天資料見 finmind_fetcher.INTRADAY_DAYS。
 INTRADAY_PARAMS = {
-    5: ChannelParams(order=10, width_pct=70, fix_slope_mismatch=True),
-    15: ChannelParams(order=10, width_pct=70, fix_slope_mismatch=True),
+    5: ChannelParams(order=10, width_pct=70, fix_slope_mismatch=True, regression_fallback=True),
+    15: ChannelParams(order=10, width_pct=70, fix_slope_mismatch=True, regression_fallback=True),
 }
 
 
-def params_for(minutes: Optional[int]) -> ChannelParams:
-    """K棒週期 → 通道參數；None（日K）或沒調過的週期用日K參數"""
+# 極短線模式（/5min 股號 短）：只看最近 1~2 天、每個小波段都算轉折，
+# 抓「最近這一段」的通道——例：8039 11/27 從 09:00 的 154.5 畫下降通道，
+# 跌破後從 11:05 低點 144.5 畫新的上升通道（跟手畫的結構一致）。
+# 基準線用影線高低點（不用開盤價重擬，那是給日K跳空用的）。
+# 這組沒有做回測，是對照手畫線調的；一般 /5min 的參數比較穩、比較不會重畫。
+SCALP_PARAMS = ChannelParams(order=3, realign_window=30, realign_order=2,
+                             secondary_window=40, secondary_order=2, stale_lookback=6,
+                             width_pct=70, fix_slope_mismatch=True, open_refit=False,
+                             regression_fallback=True)
+
+
+def params_for(minutes: Optional[int], scalp: bool = False) -> ChannelParams:
+    """K棒週期 → 通道參數；None（日K）或沒調過的週期用日K參數；scalp=True 為極短線模式"""
+    if minutes and scalp:
+        return SCALP_PARAMS
     return INTRADAY_PARAMS.get(minutes, DAILY_PARAMS) if minutes else DAILY_PARAMS
 
 
@@ -1774,6 +1789,13 @@ def get_effective_channel(df: pd.DataFrame, params: Optional['ChannelParams'] = 
     """
     p = params or DAILY_PARAMS
     result = calculate_channel(df, order=p.order)
+    if result is None and p.regression_fallback and len(df) >= 20:
+        # 例：3701 5分K 極短線，兩天一路上漲，關鍵K落在最後 11 根內、後面沒有低點
+        # 可以量寬度 → 轉折點法放棄；改用後半段資料回歸，方向看實際斜率
+        start = len(df) // 2
+        seg = df['Close'].iloc[start:].values
+        trend = 'bullish' if np.polyfit(np.arange(len(seg)), seg, 1)[0] >= 0 else 'bearish'
+        result = _fit_regression_channel(df, trend, start, len(df) - 1)
     if result is None:
         return None, None
     if p.width_pct is not None:
@@ -1783,7 +1805,8 @@ def get_effective_channel(df: pd.DataFrame, params: Optional['ChannelParams'] = 
         result = _flip_channel_trend(df, result) or result
 
     def _realign(d, r):
-        return try_realign_channel(d, r, order=p.realign_order, recent_window=p.realign_window)
+        return try_realign_channel(d, r, order=p.realign_order, recent_window=p.realign_window,
+                                   open_refit=p.open_refit)
 
     outside_ratio = channel_outside_ratio(df, result, lookback=p.stale_lookback)
     if outside_ratio >= CHANNEL_STALE_THRESHOLD:
@@ -1970,7 +1993,9 @@ def analyze_channel(df: pd.DataFrame, params: Optional['ChannelParams'] = None) 
     secondary = None
     if old_result is None and result.signal in BROKEN_SIGNALS:
         secondary = try_secondary_channel(df, result, order=p.secondary_order,
-                                          recent_window=p.secondary_window)
+                                          recent_window=p.secondary_window, open_refit=p.open_refit)
+        if secondary is not None and p.width_pct is not None:
+            secondary = _rewidth_channel(df, secondary, p.width_pct) or secondary
 
     effective = secondary if secondary is not None else result
     effective = apply_momentum_filter(df, effective)

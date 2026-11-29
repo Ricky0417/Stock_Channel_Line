@@ -471,6 +471,7 @@ def _resample_session(df_1m: pd.DataFrame, minutes: int) -> pd.DataFrame:
 
 # 各週期抓幾個交易日（跟 channel_engine.INTRADAY_PARAMS 一起回測挑出來的）
 INTRADAY_DAYS = {5: 4, 15: 8}
+SCALP_DAYS = {5: 2, 15: 3}   # 極短線模式只看最近這一兩天
 
 
 def fetch_stock_intraday(stock_id: str, minutes: int, token: Optional[str] = None,
