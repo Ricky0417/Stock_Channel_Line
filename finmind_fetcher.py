@@ -517,8 +517,13 @@ def fetch_stock_intraday(stock_id: str, minutes: int, token: Optional[str] = Non
 
     dates = sorted(frames)[-need_days:]
     df_1m = pd.concat([frames[d] for d in dates], ignore_index=True)
-    out = _resample_session(df_1m, minutes)
-    return out[out["Open"] > 0]
+    # 盤中：FinMind 分K收盤後才更新，接上 bot 自己用快照組的今天 1 分K
+    from live_bars import merge_live
+    merged, used_live = merge_live(df_1m, stock_id)
+    out = _resample_session(merged.reset_index(), minutes)
+    out = out[out["Open"] > 0]
+    out.attrs['live'] = used_live
+    return out
 
 
 # ===== 期貨分K（TaiwanFuturesKBar：1分K，一次一個日曆天，含夜盤）=====
@@ -586,13 +591,17 @@ def fetch_futures_intraday(futures_id: str, minutes: int, token: Optional[str] =
         raise ValueError(f"FinMind 沒有回傳 {futures_id} 的期貨分K資料")
 
     df = pd.concat([frames[k] for k in sorted(frames)], ignore_index=True)
-    df = df.set_index("Date").sort_index()
+    # 盤中／夜盤：FinMind 期貨分K 16:30 才更新，接上 bot 自己用快照組的 1 分K（目前只有台指期）
+    from live_bars import merge_live
+    df, used_live = merge_live(df, futures_id)
     out = df.resample(f"{minutes}min", label="left", closed="left").agg(
         {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"})
     out = out.dropna(subset=["Open"])
     out = out[out["Open"] > 0].astype(float)
     out.index.name = "Date"
-    return out.iloc[-target_bars:]
+    out = out.iloc[-target_bars:]
+    out.attrs['live'] = used_live
+    return out
 
 
 def fetch_futures_ohlc(

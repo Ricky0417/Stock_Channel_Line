@@ -38,6 +38,24 @@ from finmind_fetcher import (
     get_index_id, INDEX_NAMES, SCALP_DAYS, fetch_futures_intraday,
 )
 from predict_engine import init_engine, get_engine
+from live_bars import init_recorder
+
+# 盤中即時分K（預設開啟；LIVE_BARS=0 關閉）
+LIVE_BARS = os.environ.get('LIVE_BARS', '1') != '0'
+_live_fail = {'stocks': 0, 'futures': 0}
+
+
+async def _poll_live(fn, kind: str):
+    """盤中定時抓快照組 1 分K；連續失敗只記第一次和每 30 次，避免洗版"""
+    try:
+        await asyncio.to_thread(fn)
+        if _live_fail[kind]:
+            logger.info(f"live {kind} snapshot recovered after {_live_fail[kind]} failures")
+        _live_fail[kind] = 0
+    except Exception as e:
+        _live_fail[kind] += 1
+        if _live_fail[kind] == 1 or _live_fail[kind] % 30 == 0:
+            logger.warning(f"live {kind} snapshot failed ({_live_fail[kind]}x): {e}")
 
 from dotenv import load_dotenv
 load_dotenv()
@@ -48,6 +66,8 @@ logging.basicConfig(
     level=logging.INFO
 )
 logger = logging.getLogger(__name__)
+# 盤中快照每 10 秒跑一次，排程器每次都會印「Running job / executed successfully」，會洗掉其他 log
+logging.getLogger('apscheduler.executors.default').setLevel(logging.WARNING)
 
 TZ = ZoneInfo('Asia/Taipei')
 
@@ -293,7 +313,7 @@ def _build_analysis_reply(text: str, minutes: Optional[int] = None, scalp: bool 
         except Exception as e:
             logger.error(f"Futures intraday fetch error for {futures_id}: {e}")
             return f"❌ 抓不到 {text} 的{minutes}分K：{e}", None, None
-        name, is_realtime, snapshot = f"{futures_name} 近全", False, None
+        name, is_realtime, snapshot = f"{futures_name} 近全", df.attrs.get('live', False), None
     elif minutes:
         try:
             df = fetch_stock_intraday(text, minutes, token=FINMIND_TOKEN,
@@ -302,7 +322,7 @@ def _build_analysis_reply(text: str, minutes: Optional[int] = None, scalp: bool 
             logger.error(f"Intraday fetch error for {text}: {e}")
             return f"❌ 抓不到 {text} 的{minutes}分K：{e}", None, None
         name = fetch_stock_name(text, token=FINMIND_TOKEN) or text
-        is_realtime, snapshot = False, None
+        is_realtime, snapshot = df.attrs.get('live', False), None
     elif is_futures_keyword(text):
         futures_id, futures_name = get_futures_info(text)
         try:
@@ -912,6 +932,15 @@ def main():
                           minute=f'*/{INTRADAY_INTERVAL_MIN}', args=[app], id='intraday_alert',
                           coalesce=True, max_instances=1)
         logger.info(f"Intraday alerts every {INTRADAY_INTERVAL_MIN} min (09:00-13:30)")
+
+    if LIVE_BARS:
+        # 盤中自己用快照組今天的 1 分K（FinMind 分K收盤後才更新，見 live_bars.py）
+        rec = init_recorder(DATA_DIR, FINMIND_TOKEN)
+        scheduler.add_job(_poll_live, 'interval', seconds=10, args=[rec.poll_stocks, 'stocks'],
+                          id='live_stocks', coalesce=True, max_instances=1)
+        scheduler.add_job(_poll_live, 'interval', seconds=30, args=[rec.poll_futures, 'futures'],
+                          id='live_futures', coalesce=True, max_instances=1)
+        logger.info("Live 1-min bars: stocks every 10s (09:00-13:30), TX futures every 30s (day+night)")
 
     scheduler.start()
 
